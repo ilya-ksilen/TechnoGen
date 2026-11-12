@@ -7,14 +7,13 @@
 #define ENC_B_PIN  5
 #define ENC_SW_PIN 6
 
-// Таблица состояний для квадратурного энкодера (защита от дребезга)
 static const int8_t enc_states[] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
-static uint8_t old_AB = 3; // Начальное состояние 11 (оба пина подтянуты)
+static uint8_t old_AB = 3; 
 static int accumulated_delta = 0;
 static int accumulated_clicks = 0;
 
 static int last_button_state = 1;
-static uint32_t last_button_time = 0;
+static uint32_t last_btn_time = 0;
 static bool button_pressed_flag = false;
 
 void encoder_init(void) {
@@ -30,37 +29,27 @@ void encoder_init(void) {
 }
 
 void encoder_update(void) {
-    // 1. Обработка вращения
     uint8_t current_AB = (gpio_get_level(ENC_A_PIN) << 1) | gpio_get_level(ENC_B_PIN);
     old_AB <<= 2;
     old_AB |= current_AB;
     int8_t dir = enc_states[(old_AB & 0x0f)];
     
     if (dir != 0) {
-        // ИНВЕРТИРУЕМ направление прямо в коде
-        dir = -dir; 
+        dir = -dir; // Инверсия направления
         accumulated_delta += dir;
-        
-        // Если твоему энкодеру нужно 2 импульса на 1 шаг, меняем 4 на 2
-        if (accumulated_delta >= 2) {
-            accumulated_clicks++;
-            accumulated_delta = 0;
-        } else if (accumulated_delta <= -2) {
-            accumulated_clicks--;
-            accumulated_delta = 0;
-        }
+        if (accumulated_delta >= 2) { accumulated_clicks++; accumulated_delta = 0; }
+        else if (accumulated_delta <= -2) { accumulated_clicks--; accumulated_delta = 0; }
     }
 
-    // 2. Обработка кнопки с жестким антидребезгом
-    int current_button = gpio_get_level(ENC_SW_PIN);
-    if (current_button == 0 && last_button_state == 1) {
+    int current_btn = gpio_get_level(ENC_SW_PIN);
+    if (current_btn != last_button_state) {
         uint32_t now = xTaskGetTickCount();
-        if (now - last_button_time > pdMS_TO_TICKS(150)) { 
-            button_pressed_flag = true;
-            last_button_time = now;
+        if (now - last_btn_time > pdMS_TO_TICKS(50)) {
+            if (current_btn == 0) button_pressed_flag = true;
+            last_btn_time = now;
+            last_button_state = current_btn;
         }
     }
-    last_button_state = current_button;
 }
 
 int encoder_get_delta(void) {

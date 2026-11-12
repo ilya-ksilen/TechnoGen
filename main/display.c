@@ -3,109 +3,118 @@
 #include "driver/gpio.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
-#include "st7735.h" // Новый заголовочный файл
+#include "st7735.h"
 #include "esp_log.h"
+#include <stdio.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"   // <--- ДОБАВЛЕНО ДЛЯ РАБОТЫ vTaskDelay
+#include "freertos/task.h"       // <--- ДОБАВЛЕНО ДЛЯ pdMS_TO_TICKS
 
 static const char *TAG = "DISPLAY";
 
-// Пины SPI (согласно вашей схеме)
 #define PIN_NUM_MOSI 11
 #define PIN_NUM_CLK  12
 #define PIN_NUM_CS   10
 #define PIN_NUM_DC   9
 #define PIN_NUM_RST  8
 
-// Разрешение вашего дисплея 1.8" - сделал горизонтальным
-#define LCD_H_RES 160
-#define LCD_V_RES 128
+#define LCD_H_RES 128
+#define LCD_V_RES 160
 
 static lcd_st7735_t *lcd_handle = NULL;
+static uint16_t framebuffer[LCD_H_RES * LCD_V_RES];
+
+// --- Цвета ---
+#define COLOR_BG          0x18E3 // Темный фон
+#define COLOR_TEXT        0xFFE0 // Желтый текст
+#define COLOR_STEP_OFF    0x4208 // Серый пустой шаг
+#define COLOR_STEP_NOTE   0xFD20 // Оранжевая нота
+#define COLOR_STEP_PLAY   0xFFE0 // Желтый играющий шаг
+#define COLOR_SELECT      0xFFFF // Белая рамка
+
+static inline void draw_pixel(int x, int y, uint16_t color) {
+    if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
+        framebuffer[y * LCD_H_RES + x] = color;
+    }
+}
+
+// --- Шрифт 5x7 ---
+static const uint8_t font5x7[][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x5F, 0x00, 0x00}, {0x00, 0x07, 0x00, 0x07, 0x00}, {0x14, 0x7F, 0x14, 0x7F, 0x14}, {0x24, 0x2A, 0x7F, 0x2A, 0x12}, {0x23, 0x13, 0x08, 0x64, 0x62}, {0x36, 0x49, 0x55, 0x22, 0x50}, {0x00, 0x05, 0x03, 0x00, 0x00}, {0x00, 0x1C, 0x22, 0x41, 0x00}, {0x00, 0x41, 0x22, 0x1C, 0x00}, {0x08, 0x2A, 0x1C, 0x2A, 0x08}, {0x08, 0x08, 0x3E, 0x08, 0x08}, {0x00, 0x50, 0x30, 0x00, 0x00}, {0x08, 0x08, 0x08, 0x08, 0x08}, {0x00, 0x60, 0x60, 0x00, 0x00}, {0x20, 0x10, 0x08, 0x04, 0x02},
+    {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00}, {0x42, 0x61, 0x51, 0x49, 0x46}, {0x21, 0x41, 0x45, 0x4B, 0x31}, {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39}, {0x3C, 0x4A, 0x49, 0x49, 0x30}, {0x01, 0x71, 0x09, 0x05, 0x03}, {0x36, 0x49, 0x49, 0x49, 0x36}, {0x06, 0x49, 0x49, 0x29, 0x1E}, {0x00, 0x36, 0x36, 0x00, 0x00}, {0x00, 0x56, 0x36, 0x00, 0x00}, {0x08, 0x14, 0x22, 0x41, 0x00}, {0x14, 0x14, 0x14, 0x14, 0x14}, {0x00, 0x41, 0x22, 0x14, 0x08}, {0x02, 0x01, 0x51, 0x09, 0x06}, {0x32, 0x49, 0x79, 0x41, 0x3E},
+    {0x7E, 0x11, 0x11, 0x11, 0x7E}, {0x7F, 0x49, 0x49, 0x49, 0x36}, {0x3E, 0x41, 0x41, 0x41, 0x22}, {0x7F, 0x41, 0x41, 0x22, 0x1C}, {0x7F, 0x49, 0x49, 0x49, 0x41}, {0x7F, 0x09, 0x09, 0x09, 0x01}, {0x3E, 0x41, 0x41, 0x49, 0x7A}, {0x7F, 0x08, 0x08, 0x08, 0x7F}, {0x00, 0x41, 0x7F, 0x41, 0x00}, {0x20, 0x40, 0x41, 0x3F, 0x01}, {0x7F, 0x08, 0x14, 0x22, 0x41}, {0x7F, 0x40, 0x40, 0x40, 0x40}, {0x7F, 0x02, 0x0C, 0x02, 0x7F}, {0x7F, 0x04, 0x08, 0x10, 0x7F}, {0x3E, 0x41, 0x41, 0x41, 0x3E}, {0x7F, 0x09, 0x09, 0x09, 0x06},
+    {0x3E, 0x41, 0x51, 0x21, 0x5E}, {0x7F, 0x09, 0x19, 0x29, 0x46}, {0x46, 0x49, 0x49, 0x49, 0x31}, {0x01, 0x01, 0x7F, 0x01, 0x01}, {0x3F, 0x40, 0x40, 0x40, 0x3F}, {0x1F, 0x20, 0x40, 0x20, 0x1F}, {0x3F, 0x40, 0x38, 0x40, 0x3F}, {0x63, 0x14, 0x08, 0x14, 0x63}, {0x07, 0x08, 0x70, 0x08, 0x07}, {0x61, 0x51, 0x49, 0x45, 0x43}
+};
+
+static void draw_char(int x, int y, char c, uint16_t color) {
+    if (c < ' ' || c > 'Z') return;
+    int idx = c - ' ';
+    for (int i = 0; i < 5; i++) {
+        for (int j = 0; j < 7; j++) {
+            if ((font5x7[idx][i] >> j) & 1) draw_pixel(x + i, y + j, color);
+        }
+    }
+}
+
+static void draw_string(int x, int y, const char *str, uint16_t color) {
+    while (*str) { draw_char(x, y, *str, color); x += 6; str++; }
+}
 
 void display_init(void) {
-    ESP_LOGI(TAG, "Инициализация SPI шины...");
-    
-    // 1. Настройка SPI
     spi_bus_config_t buscfg = {
-        .mosi_io_num = PIN_NUM_MOSI,
-        .miso_io_num = -1,
-        .sclk_io_num = PIN_NUM_CLK,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .max_transfer_sz = LCD_H_RES * LCD_V_RES * sizeof(uint16_t),
+        .mosi_io_num = PIN_NUM_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_NUM_CLK,
+        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = LCD_H_RES * LCD_V_RES * 2,
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
-    // 2. Настройка и инициализация дисплея
     lcd_st7735_config_t lcd_cfg = {
-        .spi_host = SPI2_HOST,
-        .pin_cs = PIN_NUM_CS,
-        .pin_dc = PIN_NUM_DC,
-        .pin_rst = PIN_NUM_RST,
-        .width = LCD_H_RES,
-        .height = LCD_V_RES,
-        .x_offset = 2, // При необходимости скорректируйте смещение
-        .y_offset = 2, // При необходимости скорректируйте смещение
-        .color_order = LCD_ST7735_COLOR_ORDER_BGR, 
-        .invert_color = true,
+        .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
+        .width = LCD_H_RES, .height = LCD_V_RES,
+        .x_offset = 2, .y_offset = 1,  // ТВОИ РАБОЧИЕ СМЕЩЕНИЯ
+        .color_order = LCD_ST7735_COLOR_ORDER_BGR, .invert_color = true,
     };
-    
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
-    
     ESP_LOGI(TAG, "Дисплей инициализирован!");
 }
 
 void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step) {
-    static uint16_t framebuffer[LCD_H_RES * LCD_V_RES];
+    for(int i = 0; i < LCD_H_RES * LCD_V_RES; i++) framebuffer[i] = COLOR_BG;
+
+    int cols = 4;
+    int rows = 4;
+    int grid_h = LCD_V_RES - 25; // Оставляем снизу место под текст
+    int box_w = LCD_H_RES / cols;
+    int box_h = grid_h / rows;
     
-    uint16_t black  = 0x0000;
-    uint16_t grey   = 0x4208;
-    uint16_t orange = 0xFD20;
-    uint16_t yellow = 0xFFE0; // Цвет текущего играющего шага (желтый)
-    uint16_t white  = 0xFFFF; // Цвет рамки выбранного шага
+    // Рисуем сетку шагов
+    for (int i = 0; i < pat->length; i++) {
+        int r = i / cols;
+        int c = i % cols;
+        int x0 = c * box_w;
+        int y0 = r * box_h;
 
-    for(int i = 0; i < LCD_H_RES * LCD_V_RES; i++) framebuffer[i] = black;
+        uint16_t color = (pat->notes[i] == -1) ? COLOR_STEP_OFF : COLOR_STEP_NOTE;
+        if (i == playing_step && playing_step != -1) color = COLOR_STEP_PLAY;
 
-    int box_size = 24;
-    int start_x = 10;
-    int start_y = 20;
-    int spacing = 4;
-    
-    for (int i = 0; i < 16; i++) {
-        int row = i / 4;
-        int col = i % 4;
-        
-        int x0 = start_x + col * (box_size + spacing);
-        int y0 = start_y + row * (box_size + spacing);
-        
-        uint16_t color = grey;
-        if (i == playing_step) color = yellow;        // Играющая нота (желтый)
-        else if (pat->notes[i] != -1) color = orange; // Нота есть (оранжевый)
+        for (int y = y0 + 2; y < y0 + box_h - 2; y++)
+            for (int x = x0 + 2; x < x0 + box_w - 2; x++)
+                draw_pixel(x, y, color);
 
-        // Заливка квадрата
-        for (int y = y0; y < y0 + box_size; y++) {
-            for (int x = x0; x < x0 + box_size; x++) {
-                if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
-                    framebuffer[y * LCD_H_RES + x] = color;
-                }
-            }
-        }
-
-        // Рисуем белую рамку, если шаг выбран
         if (i == selected_step) {
-            for (int x = x0 - 1; x <= x0 + box_size; x++) {
-                if (x >= 0 && x < LCD_H_RES) {
-                    if (y0 - 1 >= 0) framebuffer[(y0 - 1) * LCD_H_RES + x] = white;
-                    if (y0 + box_size < LCD_V_RES) framebuffer[(y0 + box_size) * LCD_H_RES + x] = white;
-                }
-            }
-            for (int y = y0 - 1; y <= y0 + box_size; y++) {
-                if (y >= 0 && y < LCD_V_RES) {
-                    if (x0 - 1 >= 0) framebuffer[y * LCD_H_RES + (x0 - 1)] = white;
-                    if (x0 + box_size < LCD_H_RES) framebuffer[y * LCD_H_RES + (x0 + box_size)] = white;
-                }
-            }
+            for (int x = x0; x < x0 + box_w; x++) { draw_pixel(x, y0, COLOR_SELECT); draw_pixel(x, y0 + box_h - 1, COLOR_SELECT); }
+            for (int y = y0; y < y0 + box_h; y++) { draw_pixel(x0, y, COLOR_SELECT); draw_pixel(x0 + box_w - 1, y, COLOR_SELECT); }
         }
     }
-    
+
+    // Рисуем нижний текст
+    int text_y = LCD_V_RES - 15;
+    char buf[32];
+    draw_string(4, text_y, (pat->root_note < 50) ? "BASS" : "LEAD", COLOR_TEXT);
+    snprintf(buf, sizeof(buf), "%s %d", scale_name(pat->scale), pat->length);
+    draw_string(50, text_y, buf, COLOR_TEXT);
+
     lcd_st7735_draw_bitmap(lcd_handle, 0, 0, LCD_H_RES, LCD_V_RES, framebuffer);
+    
+    // Задержка, чтобы экран не мерцал (DMA должен успеть отправить данные)
+    vTaskDelay(pdMS_TO_TICKS(10));
 }

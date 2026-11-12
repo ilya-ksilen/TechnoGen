@@ -5,7 +5,7 @@
 
 void encoder_init(void);
 void encoder_update(void);
-int encoder_get_delta(void);    // Возвращает: -1 (влево), 1 (вправо), 0 (нет движения)
-bool encoder_button_pressed(void); // Возвращает true, если кнопку нажали
+int encoder_get_delta(void);
+bool encoder_button_pressed(void);
 
-#endif // ENCODER_H
+#endif
