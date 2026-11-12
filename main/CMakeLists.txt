@@ -1,0 +1,6 @@
+idf_component_register(SRCS "main.c"
+                            "pattern_generator.c"
+                            "midi_out.c"
+                            "display.c"
+                            "encoder.c"
+                       INCLUDE_DIRS ".")
