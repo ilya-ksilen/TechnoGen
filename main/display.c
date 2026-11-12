@@ -15,9 +15,9 @@ static const char *TAG = "DISPLAY";
 #define PIN_NUM_DC   9
 #define PIN_NUM_RST  8
 
-// Разрешение вашего дисплея 1.8"
-#define LCD_H_RES 128
-#define LCD_V_RES 160
+// Разрешение вашего дисплея 1.8" - сделал горизонтальным
+#define LCD_H_RES 160
+#define LCD_V_RES 128
 
 static lcd_st7735_t *lcd_handle = NULL;
 

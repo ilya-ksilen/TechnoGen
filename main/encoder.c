@@ -3,9 +3,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-// Если энкодер крутится наоборот, просто поменяй пины местами:
-#define ENC_A_PIN  5  // Был 4
-#define ENC_B_PIN  4  // Был 5
+#define ENC_A_PIN  4
+#define ENC_B_PIN  5
 #define ENC_SW_PIN 6
 
 // Таблица состояний для квадратурного энкодера (защита от дребезга)
@@ -38,12 +37,15 @@ void encoder_update(void) {
     int8_t dir = enc_states[(old_AB & 0x0f)];
     
     if (dir != 0) {
+        // ИНВЕРТИРУЕМ направление прямо в коде
+        dir = -dir; 
         accumulated_delta += dir;
-        // Один "щелчок" энкодера = 4 изменения состояний
-        if (accumulated_delta >= 4) {
+        
+        // Если твоему энкодеру нужно 2 импульса на 1 шаг, меняем 4 на 2
+        if (accumulated_delta >= 2) {
             accumulated_clicks++;
             accumulated_delta = 0;
-        } else if (accumulated_delta <= -4) {
+        } else if (accumulated_delta <= -2) {
             accumulated_clicks--;
             accumulated_delta = 0;
         }
@@ -53,7 +55,7 @@ void encoder_update(void) {
     int current_button = gpio_get_level(ENC_SW_PIN);
     if (current_button == 0 && last_button_state == 1) {
         uint32_t now = xTaskGetTickCount();
-        if (now - last_button_time > pdMS_TO_TICKS(150)) { // 150 мс — защита от двойного нажатия
+        if (now - last_button_time > pdMS_TO_TICKS(150)) { 
             button_pressed_flag = true;
             last_button_time = now;
         }
@@ -64,7 +66,7 @@ void encoder_update(void) {
 int encoder_get_delta(void) {
     int clicks = accumulated_clicks;
     accumulated_clicks = 0;
-    return clicks;
+    return -clicks;
 }
 
 bool encoder_button_pressed(void) {

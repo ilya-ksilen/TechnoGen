@@ -5,13 +5,14 @@
 #include "pattern_generator.h"
 #include "midi_out.h"
 #include "display.h"
-#include "encoder.h" // Подключаем энкодер
+#include "encoder.h"
 
 static const char *TAG = "MAIN";
 static pattern_t s_pattern;
 
-static volatile int g_current_step = 0;  // Текущий играющий шаг
-static volatile int g_selected_step = 0; // Шаг, выбранный энкодером
+static volatile int g_current_step = 0;
+static volatile int g_selected_step = 0;
+static volatile bool g_is_playing = false; // Флаг воспроизведения
 
 // Задача 1: Плеер
 void midi_task(void *pvParameters) {
@@ -19,7 +20,20 @@ void midi_task(void *pvParameters) {
     int8_t last_note = -1;
 
     while (1) {
+        // Если стоим на паузе — выключаем ноту и ждем
+        if (!g_is_playing) {
+            if (last_note != -1) {
+                midi_send_note_off((uint8_t)last_note);
+                last_note = -1;
+            }
+            g_current_step = -1; // Скрываем желтый квадрат
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
         for (uint8_t i = 0; i < s_pattern.length; i++) {
+            if (!g_is_playing) break; // Проверка на нажатие СТОП
+
             g_current_step = i;
 
             if (last_note != -1) midi_send_note_off((uint8_t)last_note);
@@ -29,16 +43,23 @@ void midi_task(void *pvParameters) {
                 last_note = s_pattern.notes[i];
             }
             
-            vTaskDelay(pdMS_TO_TICKS(step_ms));
+            // Ждем ровно step_ms, но проверяем флаг каждые 10 мс
+            uint32_t wait_ms = step_ms;
+            while (wait_ms > 0 && g_is_playing) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                wait_ms -= 10;
+            }
         }
-        if (last_note != -1) midi_send_note_off((uint8_t)last_note);
+        if (last_note != -1) {
+            midi_send_note_off((uint8_t)last_note);
+            last_note = -1;
+        }
     }
 }
 
 // Задача 2: Отрисовка UI
 void display_task(void *pvParameters) {
     while (1) {
-        // Передаем текущий играющий и выбранный шаги
         display_draw_pattern(&s_pattern, g_current_step, g_selected_step);
         vTaskDelay(pdMS_TO_TICKS(33)); 
     }
@@ -47,7 +68,7 @@ void display_task(void *pvParameters) {
 // Задача 3: Опрос энкодера
 void input_task(void *pvParameters) {
     while (1) {
-        encoder_update(); // Быстрый опрос пинов
+        encoder_update();
         
         int delta = encoder_get_delta();
         if (delta != 0) {
@@ -58,18 +79,14 @@ void input_task(void *pvParameters) {
         }
 
         if (encoder_button_pressed()) {
-            ESP_LOGI(TAG, "Генерируем новый паттерн!");
-            // Генерируем ЗДЕСЬ, но задача input_task теперь не будет вешать систему, 
-            // так как мы убрали частые вызовы из-за дребезга.
-            pattern_generate(&s_pattern); 
-            g_selected_step = 0; 
+            // Переключаем Play/Stop
+            g_is_playing = !g_is_playing;
+            ESP_LOGI(TAG, "PLAY: %s", g_is_playing ? "ON" : "OFF");
         }
 
-        // ВАЖНО: Даем процессору "подышать", чтобы не сработал Watchdog
         vTaskDelay(pdMS_TO_TICKS(10)); 
     }
 }
-
 
 void app_main(void)
 {
@@ -80,8 +97,7 @@ void app_main(void)
     pattern_init(&s_pattern, SUBGENRE_DETROIT_BASS, 36, 130, 16);
     pattern_generate_seeded(&s_pattern, 42);
 
-    // Создаем задачи
     xTaskCreate(midi_task, "midi_task", 4096, NULL, 10, NULL);
     xTaskCreate(display_task, "display_task", 4096, NULL, 5, NULL);
-    xTaskCreate(input_task, "input_task", 4096, NULL, 8, NULL); // Приоритет выше, чем у дисплея
+    xTaskCreate(input_task, "input_task", 4096, NULL, 8, NULL); 
 }
