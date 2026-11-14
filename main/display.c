@@ -18,24 +18,34 @@ static const char *TAG = "DISPLAY";
 #define PIN_NUM_DC   9
 #define PIN_NUM_RST  8
 
-#define LCD_H_RES 128
-#define LCD_V_RES 160
+// Физические размеры (для драйвера)
+#define PHYS_H 128
+#define PHYS_V 160
+
+// Логические размеры (для нашей отрисовки, Ландшафт)
+#define LOGIC_H 160
+#define LOGIC_V 128
 
 static lcd_st7735_t *lcd_handle = NULL;
-static uint16_t framebuffer[LCD_H_RES * LCD_V_RES];
+static uint16_t framebuffer[PHYS_H * PHYS_V];
 
-// Цвета
-#define COLOR_BG          0x0000 // Черный фон
+// Цвета Digitakt
+#define COLOR_BG          0x0000 // Черный
 #define COLOR_TEXT        0xFFE0 // Желтый
-#define COLOR_STEP_OFF    0x4208 // Темно-серый пустой
+#define COLOR_STEP_OFF    0x4208 // Серый пустой
 #define COLOR_STEP_NOTE   0xFD20 // Оранжевая нота
 #define COLOR_STEP_PLAY   0xF800 // Красный играющий
-#define COLOR_SELECT      0xFFFF // Белая рамка (сильный шаг и выбранный)
+#define COLOR_SELECT      0xFFFF // Белая рамка
+#define COLOR_STRONG_BEAT 0x8410 // светло-серый 
 #define COLOR_EDIT        0xF800 // Красный текст
 
-static inline void draw_pixel(int x, int y, uint16_t color) {
-    if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
-        framebuffer[y * LCD_H_RES + x] = color;
+// ГЛАВНАЯ МАГИЯ: Рисуем пиксель с поворотом на 90 градусов!
+static inline void draw_pixel_rot(int lx, int ly, uint16_t color) {
+    if (lx >= 0 && lx < LOGIC_H && ly >= 0 && ly < LOGIC_V) {
+        // Переворачиваем координаты (по часовой стрелке)
+        int px = PHYS_H - 1 - ly; 
+        int py = lx;
+        framebuffer[py * PHYS_H + px] = color;
     }
 }
 
@@ -51,7 +61,7 @@ static void draw_char(int x, int y, char c, uint16_t color) {
     int idx = c - ' ';
     for (int i = 0; i < 5; i++) {
         for (int j = 0; j < 7; j++) {
-            if ((font5x7[idx][i] >> j) & 1) draw_pixel(x + i, y + j, color);
+            if ((font5x7[idx][i] >> j) & 1) draw_pixel_rot(x + i, y + j, color);
         }
     }
 }
@@ -63,29 +73,31 @@ static void draw_string(int x, int y, const char *str, uint16_t color) {
 void display_init(void) {
     spi_bus_config_t buscfg = {
         .mosi_io_num = PIN_NUM_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_NUM_CLK,
-        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = LCD_H_RES * LCD_V_RES * 2,
+        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = PHYS_H * PHYS_V * 2,
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
     lcd_st7735_config_t lcd_cfg = {
         .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
-        .width = LCD_H_RES, .height = LCD_V_RES,
-        .x_offset = 2, .y_offset = 1,
+        .width = PHYS_H, .height = PHYS_V, // Оставляем физические размеры драйвера!
+        .x_offset = 1, .y_offset = 2,      // Смещения тоже не трогаем
         .color_order = LCD_ST7735_COLOR_ORDER_RGB, .invert_color = false,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
+    ESP_LOGI(TAG, "Дисплей (Landscape) инициализирован!");
 }
 
 void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step, bool edit_mode) {
-    for(int i = 0; i < LCD_H_RES * LCD_V_RES; i++) framebuffer[i] = COLOR_BG;
+    // Очистка (черный фон)
+    for(int i = 0; i < PHYS_H * PHYS_V; i++) framebuffer[i] = COLOR_BG;
 
     int cols = 8;
     int rows = (pat->length + cols - 1) / cols;
     if (rows == 0) rows = 1;
     
-    int grid_h = LCD_V_RES - 25;
-    int box_w = LCD_H_RES / cols;
-    int box_h = grid_h / rows;
+    int grid_h = LOGIC_V - 25; // 25 пикселей снизу под текст
+    int box_w = LOGIC_H / cols; // 160 / 8 = 20
+    int box_h = grid_h / rows;  // 103 / 2 = 51
     
     for (int i = 0; i < pat->length; i++) {
         int r = i / cols;
@@ -93,40 +105,29 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
         int x0 = c * box_w;
         int y0 = r * box_h;
 
-        uint16_t fill_color = (pat->notes[i] == -1) ? COLOR_STEP_OFF : COLOR_STEP_NOTE;
-        if (i == playing_step && playing_step != -1) fill_color = COLOR_STEP_PLAY;
+        uint16_t fill = (pat->notes[i] == -1) ? COLOR_STEP_OFF : COLOR_STEP_NOTE;
+        if (i == playing_step && playing_step != -1) fill = COLOR_STEP_PLAY;
 
-        // 1. Заливка
+        // 1. Заливка квадрата
         for (int y = y0 + 1; y < y0 + box_h - 1; y++)
             for (int x = x0 + 1; x < x0 + box_w - 1; x++)
-                draw_pixel(x, y, fill_color);
+                draw_pixel_rot(x, y, fill);
 
-        // 2. Белая рамка сильного шага (1, 5, 9, 13...)
+        // 2. Светло-серая для СИЛЬНЫХ шагов (1, 5, 9, 13...)
         if (i % 4 == 0) {
-            for (int x = x0; x < x0 + box_w; x++) {
-                draw_pixel(x, y0, COLOR_SELECT);
-                draw_pixel(x, y0 + box_h - 1, COLOR_SELECT);
-            }
-            for (int y = y0; y < y0 + box_h; y++) {
-                draw_pixel(x0, y, COLOR_SELECT);
-                draw_pixel(x0 + box_w - 1, y, COLOR_SELECT);
-            }
+            for (int x = x0; x < x0 + box_w; x++) { draw_pixel_rot(x, y0, COLOR_STRONG_BEAT); draw_pixel_rot(x, y0 + box_h - 1, COLOR_STRONG_BEAT); }
+            for (int y = y0; y < y0 + box_h; y++) { draw_pixel_rot(x0, y, COLOR_STRONG_BEAT); draw_pixel_rot(x0 + box_w - 1, y, COLOR_STRONG_BEAT); }
         }
 
-        // 3. Рамка выбранного шага (перекрывает всё)
+        // 3. Рамка ВЫБРАННОГО шага (поверх всего)
         if (i == selected_step) {
-            for (int x = x0; x < x0 + box_w; x++) {
-                if (y0 >= 0 && y0 < LCD_V_RES) draw_pixel(x, y0, COLOR_SELECT);
-                if (y0+box_h-1 >= 0 && y0+box_h-1 < LCD_V_RES) draw_pixel(x, y0 + box_h - 1, COLOR_SELECT);
-            }
-            for (int y = y0; y < y0 + box_h; y++) {
-                if (x0 >= 0 && x0 < LCD_H_RES) draw_pixel(x0, y, COLOR_SELECT);
-                if (x0+box_w-1 >= 0 && x0+box_w-1 < LCD_H_RES) draw_pixel(x0 + box_w - 1, y, COLOR_SELECT);
-            }
+            for (int x = x0; x < x0 + box_w; x++) { draw_pixel_rot(x, y0, COLOR_SELECT); draw_pixel_rot(x, y0 + box_h - 1, COLOR_SELECT); }
+            for (int y = y0; y < y0 + box_h; y++) { draw_pixel_rot(x0, y, COLOR_SELECT); draw_pixel_rot(x0 + box_w - 1, y, COLOR_SELECT); }
         }
     }
 
-    int text_y = LCD_V_RES - 15;
+    // 4. Текст снизу
+    int text_y = LOGIC_V - 15;
     char buf[32];
     draw_string(4, text_y, (pat->root_note < 50) ? "BASS" : "LEAD", COLOR_TEXT);
     if (edit_mode) {
@@ -136,6 +137,6 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
         draw_string(50, text_y, buf, COLOR_TEXT);
     }
 
-    lcd_st7735_draw_bitmap(lcd_handle, 0, 0, LCD_H_RES, LCD_V_RES, framebuffer);
-    vTaskDelay(pdMS_TO_TICKS(10));
+    lcd_st7735_draw_bitmap(lcd_handle, 0, 0, PHYS_H, PHYS_V, framebuffer);
+    vTaskDelay(pdMS_TO_TICKS(5)); // Защита от мерцания
 }
