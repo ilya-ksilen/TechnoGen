@@ -388,3 +388,24 @@ const char *scale_name(scale_type_t s)
     default:           return "?";
     }
 }
+
+int8_t get_next_scale_note(int8_t current_note, int8_t root_note, scale_type_t scale_type, int direction) {
+    uint8_t len = 0;
+    const int8_t *scale = get_scale(scale_type, &len);
+    if (scale == NULL || len == 0) return current_note + direction;
+
+    int8_t note = current_note + direction;
+    while (1) {
+        int8_t diff = note - root_note;
+        int8_t oct = diff / 12;
+        int8_t pit = diff % 12;
+        if (pit < 0) { pit += 12; oct -= 1; }
+        
+        for (int i = 0; i < len; i++) {
+            if (scale[i] == pit) {
+                return note;
+            }
+        }
+        note += direction;
+    }
+}

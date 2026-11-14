@@ -12,7 +12,7 @@ static pattern_t s_pattern;
 
 static volatile int g_current_step = 0;
 static volatile int g_selected_step = 0;
-static volatile bool g_is_playing = true; // Плеер запускается сам для теста!
+static volatile bool g_is_playing = true; 
 static volatile bool g_edit_mode = false; 
 
 void midi_task(void *pvParameters) {
@@ -55,17 +55,13 @@ void edit_note(int delta) {
     int8_t *note = &s_pattern.notes[g_selected_step];
     
     if (*note == -1) {
-        // Если шаг пустой, то при вращении по часовой ставим корень
         if (delta > 0) *note = s_pattern.root_note;
     } else {
-        *note += delta;
-        // Если спустились ниже корня, делаем пустой шаг
-        if (*note < s_pattern.root_note) {
-            *note = -1;
-        }
-        // Ограничиваем сверху
-        if (*note > s_pattern.root_note + 24) {
-            *note = s_pattern.root_note + 24;
+        if (delta < 0 && *note <= s_pattern.root_note) {
+            *note = -1; // Стираем, если ушли ниже корня
+        } else {
+            // Двигаемся строго по нотам лада
+            *note = get_next_scale_note(*note, s_pattern.root_note, s_pattern.scale, delta > 0 ? 1 : -1);
         }
     }
     ESP_LOGI(TAG, "Шаг %d: нота %d", g_selected_step, *note);
@@ -76,33 +72,28 @@ void input_task(void *pvParameters) {
         encoder_update();
         
         btn_event_t ev = encoder_get_button_event();
-        
-        // КОРОТКОЕ НАЖАТИЕ -> РЕЖИМ EDIT (ставит на паузу)
         if (ev == BTN_CLICK) {
             if (g_edit_mode) {
                 g_edit_mode = false; 
             } else {
-                g_is_playing = false; // Ставим на паузу
+                g_is_playing = false;
                 g_edit_mode = true;
             }
             ESP_LOGI(TAG, "PLAY: %d | EDIT: %d", g_is_playing, g_edit_mode);
-        } 
-        // ДОЛГОЕ НАЖАТИЕ -> PLAY/STOP
-        else if (ev == BTN_LONG_PRESS) {
-            g_edit_mode = false; // Выходим из редактирования
+        } else if (ev == BTN_LONG_PRESS) {
+            g_edit_mode = false;
             g_is_playing = !g_is_playing;
             ESP_LOGI(TAG, "PLAY: %d", g_is_playing);
         }
 
-                // 2. Обработка вращения
         int delta = encoder_get_delta();
         if (delta != 0) {
             if (g_edit_mode && !g_is_playing) {
-                edit_note(-delta); // <--- ДОБАВЛЕН МИНУС (инверсия для правильного направления)
+                edit_note(-delta); // Инверсия для логики "по часовой = вверх"
             } else {
-                g_selected_step += delta; // Движение рамки оставляем как есть
-                if (g_selected_step < 0) g_selected_step = 15;
-                if (g_selected_step > 15) g_selected_step = 0;
+                g_selected_step += delta; 
+                if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
+                if (g_selected_step >= s_pattern.length) g_selected_step = 0;
             }
         }
 

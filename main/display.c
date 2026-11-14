@@ -24,13 +24,14 @@ static const char *TAG = "DISPLAY";
 static lcd_st7735_t *lcd_handle = NULL;
 static uint16_t framebuffer[LCD_H_RES * LCD_V_RES];
 
-#define COLOR_BG          0x18E3
-#define COLOR_TEXT        0xFFE0
-#define COLOR_STEP_OFF    0x4208
-#define COLOR_STEP_NOTE   0xFD20
-#define COLOR_STEP_PLAY   0xF800 // Красный
-#define COLOR_SELECT      0xFFFF
-#define COLOR_EDIT        0xF800
+// Цвета
+#define COLOR_BG          0x0000 // Черный фон
+#define COLOR_TEXT        0xFFE0 // Желтый
+#define COLOR_STEP_OFF    0x4208 // Темно-серый пустой
+#define COLOR_STEP_NOTE   0xFD20 // Оранжевая нота
+#define COLOR_STEP_PLAY   0xF800 // Красный играющий
+#define COLOR_SELECT      0xFFFF // Белая рамка (сильный шаг и выбранный)
+#define COLOR_EDIT        0xF800 // Красный текст
 
 static inline void draw_pixel(int x, int y, uint16_t color) {
     if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
@@ -73,14 +74,15 @@ void display_init(void) {
         .color_order = LCD_ST7735_COLOR_ORDER_RGB, .invert_color = false,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
-    ESP_LOGI(TAG, "Дисплей инициализирован!");
 }
 
 void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step, bool edit_mode) {
     for(int i = 0; i < LCD_H_RES * LCD_V_RES; i++) framebuffer[i] = COLOR_BG;
 
-    int cols = 4;
-    int rows = 4;
+    int cols = 8;
+    int rows = (pat->length + cols - 1) / cols;
+    if (rows == 0) rows = 1;
+    
     int grid_h = LCD_V_RES - 25;
     int box_w = LCD_H_RES / cols;
     int box_h = grid_h / rows;
@@ -91,23 +93,42 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
         int x0 = c * box_w;
         int y0 = r * box_h;
 
-        uint16_t color = (pat->notes[i] == -1) ? COLOR_STEP_OFF : COLOR_STEP_NOTE;
-        if (i == playing_step && playing_step != -1) color = COLOR_STEP_PLAY;
+        uint16_t fill_color = (pat->notes[i] == -1) ? COLOR_STEP_OFF : COLOR_STEP_NOTE;
+        if (i == playing_step && playing_step != -1) fill_color = COLOR_STEP_PLAY;
 
-        for (int y = y0 + 2; y < y0 + box_h - 2; y++)
-            for (int x = x0 + 2; x < x0 + box_w - 2; x++)
-                draw_pixel(x, y, color);
+        // 1. Заливка
+        for (int y = y0 + 1; y < y0 + box_h - 1; y++)
+            for (int x = x0 + 1; x < x0 + box_w - 1; x++)
+                draw_pixel(x, y, fill_color);
 
+        // 2. Белая рамка сильного шага (1, 5, 9, 13...)
+        if (i % 4 == 0) {
+            for (int x = x0; x < x0 + box_w; x++) {
+                draw_pixel(x, y0, COLOR_SELECT);
+                draw_pixel(x, y0 + box_h - 1, COLOR_SELECT);
+            }
+            for (int y = y0; y < y0 + box_h; y++) {
+                draw_pixel(x0, y, COLOR_SELECT);
+                draw_pixel(x0 + box_w - 1, y, COLOR_SELECT);
+            }
+        }
+
+        // 3. Рамка выбранного шага (перекрывает всё)
         if (i == selected_step) {
-            for (int x = x0; x < x0 + box_w; x++) { draw_pixel(x, y0, COLOR_SELECT); draw_pixel(x, y0 + box_h - 1, COLOR_SELECT); }
-            for (int y = y0; y < y0 + box_h; y++) { draw_pixel(x0, y, COLOR_SELECT); draw_pixel(x0 + box_w - 1, y, COLOR_SELECT); }
+            for (int x = x0; x < x0 + box_w; x++) {
+                if (y0 >= 0 && y0 < LCD_V_RES) draw_pixel(x, y0, COLOR_SELECT);
+                if (y0+box_h-1 >= 0 && y0+box_h-1 < LCD_V_RES) draw_pixel(x, y0 + box_h - 1, COLOR_SELECT);
+            }
+            for (int y = y0; y < y0 + box_h; y++) {
+                if (x0 >= 0 && x0 < LCD_H_RES) draw_pixel(x0, y, COLOR_SELECT);
+                if (x0+box_w-1 >= 0 && x0+box_w-1 < LCD_H_RES) draw_pixel(x0 + box_w - 1, y, COLOR_SELECT);
+            }
         }
     }
 
     int text_y = LCD_V_RES - 15;
     char buf[32];
     draw_string(4, text_y, (pat->root_note < 50) ? "BASS" : "LEAD", COLOR_TEXT);
-    
     if (edit_mode) {
         draw_string(50, text_y, "EDIT", COLOR_EDIT);
     } else {
