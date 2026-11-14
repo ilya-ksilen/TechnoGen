@@ -32,5 +32,6 @@
     "--background-index",
     "--query-driver=**",
     "--compile-commands-dir=c:\\Users\\User\\sample_project\\build"
-  ]
+  ],
+  "idf.flashType": "JTAG"
 }

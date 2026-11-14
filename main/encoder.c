@@ -12,9 +12,10 @@ static uint8_t old_AB = 3;
 static int accumulated_delta = 0;
 static int accumulated_clicks = 0;
 
-static int last_button_state = 1;
-static uint32_t last_btn_time = 0;
-static bool button_pressed_flag = false;
+static bool btn_is_down = false;
+static uint32_t btn_press_time = 0;
+static bool long_press_fired = false;
+static btn_event_t current_event = BTN_NONE;
 
 void encoder_init(void) {
     gpio_config_t io_conf = {
@@ -29,39 +30,48 @@ void encoder_init(void) {
 }
 
 void encoder_update(void) {
+    // 1. Обработка вращения
     uint8_t current_AB = (gpio_get_level(ENC_A_PIN) << 1) | gpio_get_level(ENC_B_PIN);
     old_AB <<= 2;
     old_AB |= current_AB;
     int8_t dir = enc_states[(old_AB & 0x0f)];
     
     if (dir != 0) {
-        dir = -dir; // Инверсия направления
+        dir = -dir; 
         accumulated_delta += dir;
         if (accumulated_delta >= 2) { accumulated_clicks++; accumulated_delta = 0; }
         else if (accumulated_delta <= -2) { accumulated_clicks--; accumulated_delta = 0; }
     }
 
+    // 2. Обработка кнопки (клик и удержание)
     int current_btn = gpio_get_level(ENC_SW_PIN);
-    if (current_btn != last_button_state) {
-        uint32_t now = xTaskGetTickCount();
-        if (now - last_btn_time > pdMS_TO_TICKS(50)) {
-            if (current_btn == 0) button_pressed_flag = true;
-            last_btn_time = now;
-            last_button_state = current_btn;
+    
+    if (current_btn == 0 && !btn_is_down) {
+        btn_is_down = true;
+        btn_press_time = xTaskGetTickCount();
+        long_press_fired = false;
+    } else if (current_btn == 1 && btn_is_down) {
+        btn_is_down = false;
+        if (!long_press_fired) {
+            current_event = BTN_CLICK; // Был короткий клик
         }
+    }
+    
+    // Проверка на долгое нажатие (700 мс)
+    if (btn_is_down && !long_press_fired && (xTaskGetTickCount() - btn_press_time > pdMS_TO_TICKS(700))) {
+        current_event = BTN_LONG_PRESS;
+        long_press_fired = true; 
     }
 }
 
 int encoder_get_delta(void) {
     int clicks = accumulated_clicks;
     accumulated_clicks = 0;
-    return -clicks;
+    return clicks;
 }
 
-bool encoder_button_pressed(void) {
-    if (button_pressed_flag) {
-        button_pressed_flag = false;
-        return true;
-    }
-    return false;
+btn_event_t encoder_get_button_event(void) {
+    btn_event_t ev = current_event;
+    current_event = BTN_NONE;
+    return ev;
 }

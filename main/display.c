@@ -7,8 +7,8 @@
 #include "esp_log.h"
 #include <stdio.h>
 #include <string.h>
-#include "freertos/FreeRTOS.h"   // <--- ДОБАВЛЕНО ДЛЯ РАБОТЫ vTaskDelay
-#include "freertos/task.h"       // <--- ДОБАВЛЕНО ДЛЯ pdMS_TO_TICKS
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "DISPLAY";
 
@@ -24,13 +24,13 @@ static const char *TAG = "DISPLAY";
 static lcd_st7735_t *lcd_handle = NULL;
 static uint16_t framebuffer[LCD_H_RES * LCD_V_RES];
 
-// --- Цвета ---
-#define COLOR_BG          0x18E3 // Темный фон
-#define COLOR_TEXT        0xFFE0 // Желтый текст
-#define COLOR_STEP_OFF    0x4208 // Серый пустой шаг
-#define COLOR_STEP_NOTE   0xFD20 // Оранжевая нота
-#define COLOR_STEP_PLAY   0xFFE0 // Желтый играющий шаг
-#define COLOR_SELECT      0xFFFF // Белая рамка
+#define COLOR_BG          0x18E3
+#define COLOR_TEXT        0xFFE0
+#define COLOR_STEP_OFF    0x4208
+#define COLOR_STEP_NOTE   0xFD20
+#define COLOR_STEP_PLAY   0xF800 // Красный
+#define COLOR_SELECT      0xFFFF
+#define COLOR_EDIT        0xF800
 
 static inline void draw_pixel(int x, int y, uint16_t color) {
     if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
@@ -38,7 +38,6 @@ static inline void draw_pixel(int x, int y, uint16_t color) {
     }
 }
 
-// --- Шрифт 5x7 ---
 static const uint8_t font5x7[][5] = {
     {0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x5F, 0x00, 0x00}, {0x00, 0x07, 0x00, 0x07, 0x00}, {0x14, 0x7F, 0x14, 0x7F, 0x14}, {0x24, 0x2A, 0x7F, 0x2A, 0x12}, {0x23, 0x13, 0x08, 0x64, 0x62}, {0x36, 0x49, 0x55, 0x22, 0x50}, {0x00, 0x05, 0x03, 0x00, 0x00}, {0x00, 0x1C, 0x22, 0x41, 0x00}, {0x00, 0x41, 0x22, 0x1C, 0x00}, {0x08, 0x2A, 0x1C, 0x2A, 0x08}, {0x08, 0x08, 0x3E, 0x08, 0x08}, {0x00, 0x50, 0x30, 0x00, 0x00}, {0x08, 0x08, 0x08, 0x08, 0x08}, {0x00, 0x60, 0x60, 0x00, 0x00}, {0x20, 0x10, 0x08, 0x04, 0x02},
     {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00}, {0x42, 0x61, 0x51, 0x49, 0x46}, {0x21, 0x41, 0x45, 0x4B, 0x31}, {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39}, {0x3C, 0x4A, 0x49, 0x49, 0x30}, {0x01, 0x71, 0x09, 0x05, 0x03}, {0x36, 0x49, 0x49, 0x49, 0x36}, {0x06, 0x49, 0x49, 0x29, 0x1E}, {0x00, 0x36, 0x36, 0x00, 0x00}, {0x00, 0x56, 0x36, 0x00, 0x00}, {0x08, 0x14, 0x22, 0x41, 0x00}, {0x14, 0x14, 0x14, 0x14, 0x14}, {0x00, 0x41, 0x22, 0x14, 0x08}, {0x02, 0x01, 0x51, 0x09, 0x06}, {0x32, 0x49, 0x79, 0x41, 0x3E},
@@ -70,23 +69,22 @@ void display_init(void) {
     lcd_st7735_config_t lcd_cfg = {
         .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
         .width = LCD_H_RES, .height = LCD_V_RES,
-        .x_offset = 2, .y_offset = 1,  // ТВОИ РАБОЧИЕ СМЕЩЕНИЯ
+        .x_offset = 2, .y_offset = 1,
         .color_order = LCD_ST7735_COLOR_ORDER_BGR, .invert_color = true,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
     ESP_LOGI(TAG, "Дисплей инициализирован!");
 }
 
-void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step) {
+void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step, bool edit_mode) {
     for(int i = 0; i < LCD_H_RES * LCD_V_RES; i++) framebuffer[i] = COLOR_BG;
 
     int cols = 4;
     int rows = 4;
-    int grid_h = LCD_V_RES - 25; // Оставляем снизу место под текст
+    int grid_h = LCD_V_RES - 25;
     int box_w = LCD_H_RES / cols;
     int box_h = grid_h / rows;
     
-    // Рисуем сетку шагов
     for (int i = 0; i < pat->length; i++) {
         int r = i / cols;
         int c = i % cols;
@@ -106,15 +104,17 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
         }
     }
 
-    // Рисуем нижний текст
     int text_y = LCD_V_RES - 15;
     char buf[32];
     draw_string(4, text_y, (pat->root_note < 50) ? "BASS" : "LEAD", COLOR_TEXT);
-    snprintf(buf, sizeof(buf), "%s %d", scale_name(pat->scale), pat->length);
-    draw_string(50, text_y, buf, COLOR_TEXT);
+    
+    if (edit_mode) {
+        draw_string(50, text_y, "EDIT", COLOR_EDIT);
+    } else {
+        snprintf(buf, sizeof(buf), "%s %d", scale_name(pat->scale), pat->length);
+        draw_string(50, text_y, buf, COLOR_TEXT);
+    }
 
     lcd_st7735_draw_bitmap(lcd_handle, 0, 0, LCD_H_RES, LCD_V_RES, framebuffer);
-    
-    // Задержка, чтобы экран не мерцал (DMA должен успеть отправить данные)
     vTaskDelay(pdMS_TO_TICKS(10));
 }

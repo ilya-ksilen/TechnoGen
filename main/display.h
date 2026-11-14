@@ -6,6 +6,6 @@
 #include "pattern_generator.h"
 
 void display_init(void);
-void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step);
+void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step, bool edit_mode);
 
 #endif
