@@ -55,11 +55,18 @@ void edit_note(int delta) {
     int8_t *note = &s_pattern.notes[g_selected_step];
     
     if (*note == -1) {
-        if (delta > 0) *note = s_pattern.root_note; // Из пустоты ставим первую ноту
+        // Если шаг пустой, то при вращении по часовой ставим корень
+        if (delta > 0) *note = s_pattern.root_note;
     } else {
         *note += delta;
-        if (*note < s_pattern.root_note) *note = -1; // Убираем ноту
-        if (*note > s_pattern.root_note + 24) *note = s_pattern.root_note + 24;
+        // Если спустились ниже корня, делаем пустой шаг
+        if (*note < s_pattern.root_note) {
+            *note = -1;
+        }
+        // Ограничиваем сверху
+        if (*note > s_pattern.root_note + 24) {
+            *note = s_pattern.root_note + 24;
+        }
     }
     ESP_LOGI(TAG, "Шаг %d: нота %d", g_selected_step, *note);
 }
@@ -87,12 +94,13 @@ void input_task(void *pvParameters) {
             ESP_LOGI(TAG, "PLAY: %d", g_is_playing);
         }
 
+                // 2. Обработка вращения
         int delta = encoder_get_delta();
         if (delta != 0) {
-            if (g_edit_mode) {
-                edit_note(delta); 
+            if (g_edit_mode && !g_is_playing) {
+                edit_note(-delta); // <--- ДОБАВЛЕН МИНУС (инверсия для правильного направления)
             } else {
-                g_selected_step += delta; 
+                g_selected_step += delta; // Движение рамки оставляем как есть
                 if (g_selected_step < 0) g_selected_step = 15;
                 if (g_selected_step > 15) g_selected_step = 0;
             }

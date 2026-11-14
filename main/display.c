@@ -70,7 +70,7 @@ void display_init(void) {
         .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
         .width = LCD_H_RES, .height = LCD_V_RES,
         .x_offset = 2, .y_offset = 1,
-        .color_order = LCD_ST7735_COLOR_ORDER_BGR, .invert_color = true,
+        .color_order = LCD_ST7735_COLOR_ORDER_RGB, .invert_color = false,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
     ESP_LOGI(TAG, "Дисплей инициализирован!");
