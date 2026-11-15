@@ -91,7 +91,7 @@ void input_task(void *pvParameters) {
             if (g_edit_mode && !g_is_playing) {
                 edit_note(-delta); // Инверсия для логики "по часовой = вверх"
             } else {
-                g_selected_step += delta; 
+                g_selected_step -= delta; 
                 if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
                 if (g_selected_step >= s_pattern.length) g_selected_step = 0;
             }
