@@ -53,15 +53,22 @@ void edit_note(int delta) {
     if (g_selected_step >= s_pattern.length) return;
     
     int8_t *note = &s_pattern.notes[g_selected_step];
+    int8_t min_note = 24; // на октаву ниже
+    int8_t max_note = 48; // на октаву выше
     
     if (*note == -1) {
+        // Из пустоты ставим тонику
         if (delta > 0) *note = s_pattern.root_note;
     } else {
-        if (delta < 0 && *note <= s_pattern.root_note) {
-            *note = -1; // Стираем, если ушли ниже корня
+        int8_t next = get_next_scale_note(*note, s_pattern.root_note, s_pattern.scale, delta > 0 ? 1 : -1);
+        
+        // Просто упираемся в границы, ничего не удаляя
+        if (next < min_note) {
+            *note = min_note;
+        } else if (next > max_note) {
+            *note = max_note;
         } else {
-            // Двигаемся строго по нотам лада
-            *note = get_next_scale_note(*note, s_pattern.root_note, s_pattern.scale, delta > 0 ? 1 : -1);
+            *note = next;
         }
     }
     ESP_LOGI(TAG, "Шаг %d: нота %d", g_selected_step, *note);
