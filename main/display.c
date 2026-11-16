@@ -80,7 +80,7 @@ void display_init(void) {
     lcd_st7735_config_t lcd_cfg = {
         .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
         .width = PHYS_H, .height = PHYS_V, // Оставляем физические размеры драйвера!
-        .x_offset = 1, .y_offset = 2,      // Смещения тоже не трогаем
+        .x_offset = 2, .y_offset = 1,      
         .color_order = LCD_ST7735_COLOR_ORDER_RGB, .invert_color = false,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
@@ -113,20 +113,20 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
             for (int x = x0 + 1; x < x0 + box_w - 1; x++)
                 draw_pixel_rot(x, y, fill);
 
-        // 2. Светло-серая для СИЛЬНЫХ шагов (1, 5, 9, 13...)
-        if (i % 4 == 0) {
-            for (int x = x0; x < x0 + box_w; x++) { draw_pixel_rot(x, y0, COLOR_STRONG_BEAT); draw_pixel_rot(x, y0 + box_h - 1, COLOR_STRONG_BEAT); }
-            for (int y = y0; y < y0 + box_h; y++) { draw_pixel_rot(x0, y, COLOR_STRONG_BEAT); draw_pixel_rot(x0 + box_w - 1, y, COLOR_STRONG_BEAT); }
-        }
-
-        // 3. Рамка ВЫБРАННОГО шага (поверх всего)
+        // 2. Рамка ВЫБРАННОГО шага (оставляем только её)
         if (i == selected_step) {
-            for (int x = x0; x < x0 + box_w; x++) { draw_pixel_rot(x, y0, COLOR_SELECT); draw_pixel_rot(x, y0 + box_h - 1, COLOR_SELECT); }
-            for (int y = y0; y < y0 + box_h; y++) { draw_pixel_rot(x0, y, COLOR_SELECT); draw_pixel_rot(x0 + box_w - 1, y, COLOR_SELECT); }
+            for (int x = x0; x < x0 + box_w; x++) { 
+                draw_pixel_rot(x, y0, COLOR_SELECT); 
+                draw_pixel_rot(x, y0 + box_h - 1, COLOR_SELECT); 
+            }
+            for (int y = y0; y < y0 + box_h; y++) { 
+                draw_pixel_rot(x0, y, COLOR_SELECT); 
+                draw_pixel_rot(x0 + box_w - 1, y, COLOR_SELECT); 
+            }
         }
     }
 
-    // 4. Текст снизу
+    // 3. Текст снизу
     int text_y = LOGIC_V - 15;
     char buf[32];
     draw_string(4, text_y, (pat->root_note < 50) ? "BASS" : "LEAD", COLOR_TEXT);
@@ -138,5 +138,5 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
     }
 
     lcd_st7735_draw_bitmap(lcd_handle, 0, 0, PHYS_H, PHYS_V, framebuffer);
-    vTaskDelay(pdMS_TO_TICKS(5)); // Защита от мерцания
+    vTaskDelay(pdMS_TO_TICKS(5)); 
 }
