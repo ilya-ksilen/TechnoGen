@@ -6,6 +6,7 @@
 #include "midi_out.h"
 #include "display.h"
 #include "encoder.h"
+#include "buttons.h"
 
 static const char *TAG = "MAIN";
 static pattern_t s_pattern;
@@ -14,6 +15,12 @@ static volatile int g_current_step = 0;
 static volatile int g_selected_step = 0;
 static volatile bool g_is_playing = true; 
 static volatile bool g_edit_mode = false; 
+
+// Переменные для хранения текущих настроек
+static int current_genre_idx = 0; // 0=Detroit, 1=Industrial
+static int current_mode_idx = 0;  // 0=Bass, 1=Lead
+static int current_root_idx = 0;  // 0=C, 1=C#...
+static int8_t backup_note = -1;   // Для функции Undo (возврат ноты)
 
 void midi_task(void *pvParameters) {
     const uint32_t step_ms = 60000u / (uint32_t)s_pattern.bpm / 4u;
@@ -49,58 +56,104 @@ void display_task(void *pvParameters) {
     }
 }
 
+// Обновление паттерна при смене жанра, режима или тональности
+void regenerate_pattern(void) {
+    subgenre_t sub = current_genre_idx == 0 ? SUBGENRE_DETROIT_BASS : SUBGENRE_INDUSTRIAL_BASS;
+    uint8_t root = 36 + current_root_idx;
+    if (current_mode_idx == 1) { // Lead
+        sub = current_genre_idx == 0 ? SUBGENRE_DETROIT_LEAD : SUBGENRE_INDUSTRIAL_LEAD;
+        root = 60 + current_root_idx;
+    }
+    pattern_init(&s_pattern, sub, root, 130, 16);
+    pattern_generate(&s_pattern); // Живой рандом
+    g_selected_step = 0;
+    backup_note = -1;
+}
+
 void edit_note(int delta) {
     if (g_selected_step >= s_pattern.length) return;
     
     int8_t *note = &s_pattern.notes[g_selected_step];
-    int8_t min_note = 24; // на октаву ниже
-    int8_t max_note = 48; // на октаву выше
+    int8_t min_note = 24;
+    int8_t max_note = 48;
     
     if (*note == -1) {
-        // Из пустоты ставим тонику
         if (delta > 0) *note = s_pattern.root_note;
     } else {
         int8_t next = get_next_scale_note(*note, s_pattern.root_note, s_pattern.scale, delta > 0 ? 1 : -1);
-        
-        // Просто упираемся в границы, ничего не удаляя
-        if (next < min_note) {
-            *note = min_note;
-        } else if (next > max_note) {
-            *note = max_note;
-        } else {
-            *note = next;
-        }
+        if (next < min_note) *note = min_note;
+        else if (next > max_note) *note = max_note;
+        else *note = next;
     }
-    ESP_LOGI(TAG, "Шаг %d: нота %d", g_selected_step, *note);
+    backup_note = -1; // Сбрасываем бэкап при ручном изменении
 }
 
 void input_task(void *pvParameters) {
     while (1) {
         encoder_update();
+        buttons_update();
         
+        // --- ЭНКОДЕР ---
         btn_event_t ev = encoder_get_button_event();
         if (ev == BTN_CLICK) {
-            if (g_edit_mode) {
-                g_edit_mode = false; 
-            } else {
-                g_is_playing = false;
-                g_edit_mode = true;
-            }
-            ESP_LOGI(TAG, "PLAY: %d | EDIT: %d", g_is_playing, g_edit_mode);
+            g_edit_mode = !g_edit_mode;
+            if (g_edit_mode) g_is_playing = false;
         } else if (ev == BTN_LONG_PRESS) {
             g_edit_mode = false;
             g_is_playing = !g_is_playing;
-            ESP_LOGI(TAG, "PLAY: %d", g_is_playing);
         }
 
         int delta = encoder_get_delta();
         if (delta != 0) {
             if (g_edit_mode && !g_is_playing) {
-                edit_note(-delta); // Инверсия для логики "по часовой = вверх"
+                edit_note(-delta);
             } else {
                 g_selected_step -= delta; 
                 if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
                 if (g_selected_step >= s_pattern.length) g_selected_step = 0;
+                backup_note = -1;
+            }
+        }
+
+        // --- ФИЗИЧЕСКИЕ КНОПКИ ---
+        if (buttons_pressed(BTN_PLAY)) {
+            g_edit_mode = false;
+            g_is_playing = !g_is_playing;
+        }
+        
+        if (buttons_pressed(BTN_GENERATE)) {
+            regenerate_pattern();
+        }
+        
+        if (buttons_pressed(BTN_MODE)) {
+            current_mode_idx = (current_mode_idx + 1) % 2;
+            regenerate_pattern();
+        }
+        
+        if (buttons_pressed(BTN_GENRE)) {
+            current_genre_idx = (current_genre_idx + 1) % 2;
+            regenerate_pattern();
+        }
+        
+        if (buttons_pressed(BTN_ROOT)) {
+            current_root_idx = (current_root_idx + 1) % 12;
+            regenerate_pattern();
+        }
+        
+        if (buttons_pressed(BTN_SCALE)) {
+            // Временно: перегенерация. Позже сделаем принудительный выбор лада
+            pattern_generate(&s_pattern); 
+        }
+
+        // Кнопка DELETE (только в режиме EDIT)
+        if (buttons_pressed(BTN_DELETE) && g_edit_mode && !g_is_playing) {
+            int8_t *note = &s_pattern.notes[g_selected_step];
+            if (*note != -1) {
+                backup_note = *note; // Запоминаем
+                *note = -1;          // Удаляем
+            } else if (backup_note != -1) {
+                *note = backup_note; // Возвращаем
+                backup_note = -1;
             }
         }
 
@@ -112,9 +165,9 @@ void app_main(void) {
     midi_out_init();
     display_init();
     encoder_init();
+    buttons_init();
 
-    pattern_init(&s_pattern, SUBGENRE_DETROIT_BASS, 36, 130, 16);
-    pattern_generate_seeded(&s_pattern, 42);
+    regenerate_pattern(); // Генерируем первый паттерн
 
     xTaskCreate(midi_task, "midi_task", 4096, NULL, 10, NULL);
     xTaskCreate(display_task, "display_task", 4096, NULL, 5, NULL);
