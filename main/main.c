@@ -7,6 +7,9 @@
 #include "display.h"
 #include "encoder.h"
 #include "buttons.h"
+#include "driver/gpio.h"
+
+#define LED_BPM_PIN 13
 
 static const char *TAG = "MAIN";
 static pattern_t s_pattern;
@@ -30,6 +33,7 @@ void midi_task(void *pvParameters) {
         if (!g_is_playing) {
             if (last_note != -1) { midi_send_note_off((uint8_t)last_note); last_note = -1; }
             g_current_step = -1;
+            gpio_set_level(LED_BPM_PIN, 0); // Гасим светодиод на паузе
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
@@ -44,7 +48,17 @@ void midi_task(void *pvParameters) {
                 last_note = s_pattern.notes[i];
             }
             
-            vTaskDelay(pdMS_TO_TICKS(step_ms));
+            // --- ЛОГИКА СВЕТОДИОДА ---
+            if (i % 4 == 0) { // Если это сильная доля (0, 4, 8, 12...)
+                gpio_set_level(LED_BPM_PIN, 1); // Включаем
+                vTaskDelay(pdMS_TO_TICKS(20));   // Ждем 20 мс (вспышка)
+                gpio_set_level(LED_BPM_PIN, 0); // Выключаем
+                // Ждем оставшееся время шага
+                vTaskDelay(pdMS_TO_TICKS(step_ms - 20)); 
+            } else {
+                // Обычный шаг, светодиод не трогаем
+                vTaskDelay(pdMS_TO_TICKS(step_ms));
+            }
         }
     }
 }
@@ -98,9 +112,11 @@ void input_task(void *pvParameters) {
         if (ev == BTN_CLICK) {
             g_edit_mode = !g_edit_mode;
             if (g_edit_mode) g_is_playing = false;
+            ESP_LOGI(TAG, "ENC CLICK");
         } else if (ev == BTN_LONG_PRESS) {
             g_edit_mode = false;
             g_is_playing = !g_is_playing;
+            ESP_LOGI(TAG, "ENC LONG PRESS");
         }
 
         int delta = encoder_get_delta();
@@ -111,48 +127,47 @@ void input_task(void *pvParameters) {
                 g_selected_step -= delta; 
                 if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
                 if (g_selected_step >= s_pattern.length) g_selected_step = 0;
-                backup_note = -1;
             }
         }
 
-        // --- ФИЗИЧЕСКИЕ КНОПКИ ---
+        // --- ФИЗИЧЕСКИЕ КНОПКИ (с отладочными логами) ---
         if (buttons_pressed(BTN_PLAY)) {
+            ESP_LOGI(TAG, ">>> [GPIO 7] PLAY/STOP");
             g_edit_mode = false;
             g_is_playing = !g_is_playing;
         }
-        
         if (buttons_pressed(BTN_GENERATE)) {
+            ESP_LOGI(TAG, ">>> [GPIO 15] GENERATE");
             regenerate_pattern();
         }
-        
         if (buttons_pressed(BTN_MODE)) {
+            ESP_LOGI(TAG, ">>> [GPIO 16] MODE");
             current_mode_idx = (current_mode_idx + 1) % 2;
             regenerate_pattern();
         }
-        
         if (buttons_pressed(BTN_GENRE)) {
+            ESP_LOGI(TAG, ">>> [GPIO 18] GENRE");
             current_genre_idx = (current_genre_idx + 1) % 2;
             regenerate_pattern();
         }
-        
         if (buttons_pressed(BTN_ROOT)) {
-            current_root_idx = (current_root_idx + 1) % 12;
+            ESP_LOGI(TAG, ">>> [GPIO 19] ROOT");
+            // Пока не меняем тональность принудительно, просто перегенерируем
             regenerate_pattern();
         }
-        
         if (buttons_pressed(BTN_SCALE)) {
-            // Временно: перегенерация. Позже сделаем принудительный выбор лада
-            pattern_generate(&s_pattern); 
+            ESP_LOGI(TAG, ">>> [GPIO 20] SCALE");
+            regenerate_pattern(); 
         }
-
-        // Кнопка DELETE (только в режиме EDIT)
         if (buttons_pressed(BTN_DELETE) && g_edit_mode && !g_is_playing) {
             int8_t *note = &s_pattern.notes[g_selected_step];
             if (*note != -1) {
-                backup_note = *note; // Запоминаем
-                *note = -1;          // Удаляем
+                backup_note = *note; 
+                *note = -1;          
+                ESP_LOGI(TAG, ">>> [GPIO 21] DELETE (Нота удалена)");
             } else if (backup_note != -1) {
-                *note = backup_note; // Возвращаем
+                *note = backup_note; 
+                ESP_LOGI(TAG, ">>> [GPIO 21] RESTORE (Нота возвращена)");
                 backup_note = -1;
             }
         }
@@ -168,6 +183,17 @@ void app_main(void) {
     buttons_init();
 
     regenerate_pattern(); // Генерируем первый паттерн
+
+    gpio_config_t led_conf = {
+        .pin_bit_mask = (1ULL << LED_BPM_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&led_conf);
+
+    regenerate_pattern();
 
     xTaskCreate(midi_task, "midi_task", 4096, NULL, 10, NULL);
     xTaskCreate(display_task, "display_task", 4096, NULL, 5, NULL);
