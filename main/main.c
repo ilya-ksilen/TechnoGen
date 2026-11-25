@@ -19,14 +19,22 @@ static volatile int g_selected_step = 0;
 static volatile bool g_is_playing = true; 
 static volatile bool g_edit_mode = false; 
 
-// Переменные для хранения текущих настроек
-static int current_genre_idx = 0; // 0=Detroit, 1=Industrial
-static int current_mode_idx = 0;  // 0=Bass, 1=Lead
-static int current_root_idx = 0;  // 0=C, 1=C#...
+// --- Настройки, которые редактируются в меню ---
+static int current_genre_idx = 0;  // 0=Detroit, 1=Industrial
+static int current_mode_idx  = 0;  // 0=Bass, 1=Lead
+static int current_root_idx  = 0;  // 0=C, 1=C#...
+static int current_scale_idx = SCALE_MINOR; // 0=MAJ, 1=MIN, 2=DOR, 3=FRG
+static int current_bpm       = 130;         // 60..180
+static int current_len       = 16;          // 4..64
 static int8_t backup_note = -1;   // Для функции Undo (возврат ноты)
 
+// --- Состояние меню настроек (ячейки: MOD, GEN, KEY, SCL, BPM, LEN) ---
+#define MENU_CELLS 6
+static volatile bool g_menu_active = false; // меню открыто
+static volatile bool g_menu_edit   = false; // редактируем значение выбранной ячейки
+static volatile int  g_menu_sel    = 0;     // выбранная ячейка 0..MENU_CELLS-1
+
 void midi_task(void *pvParameters) {
-    const uint32_t step_ms = 60000u / (uint32_t)s_pattern.bpm / 4u;
     int8_t last_note = -1;
 
     while (1) {
@@ -41,6 +49,10 @@ void midi_task(void *pvParameters) {
         for (uint8_t i = 0; i < s_pattern.length; i++) {
             if (!g_is_playing) break;
             g_current_step = i;
+
+            // BPM пересчитываем на каждом шаге: изменение BPM в меню применяется сразу
+            uint32_t step_ms = 60000u / (uint32_t)s_pattern.bpm / 4u;
+            if (step_ms < 21) step_ms = 21;
 
             if (last_note != -1) midi_send_note_off((uint8_t)last_note);
             if (s_pattern.notes[i] != -1) {
@@ -65,21 +77,71 @@ void midi_task(void *pvParameters) {
 
 void display_task(void *pvParameters) {
     while (1) {
+        display_set_menu_state(g_menu_sel, g_menu_edit, g_menu_active);
         display_draw_pattern(&s_pattern, g_current_step, g_selected_step, g_edit_mode);
         vTaskDelay(pdMS_TO_TICKS(33)); 
     }
 }
 
-// Обновление паттерна при смене жанра, режима или тональности
-void regenerate_pattern(void) {
-    subgenre_t sub = current_genre_idx == 0 ? SUBGENRE_DETROIT_BASS : SUBGENRE_INDUSTRIAL_BASS;
-    uint8_t root = 36 + current_root_idx;
-    if (current_mode_idx == 1) { // Lead
-        sub = current_genre_idx == 0 ? SUBGENRE_DETROIT_LEAD : SUBGENRE_INDUSTRIAL_LEAD;
-        root = 60 + current_root_idx;
+// Приведение значения в диапазон [lo..hi] по кругу
+static int wrap_int(int v, int lo, int hi) {
+    int span = hi - lo + 1;
+    while (v < lo) v += span;
+    while (v > hi) v -= span;
+    return v;
+}
+
+// Перенос настроек из меню в s_pattern (ноты не трогаем - они обновятся при GENERATE)
+static void menu_apply_to_pattern(void) {
+    if (current_mode_idx == 0) {
+        s_pattern.subgenre = (current_genre_idx == 0) ? SUBGENRE_DETROIT_BASS : SUBGENRE_INDUSTRIAL_BASS;
+        s_pattern.root_note = (uint8_t)(36 + current_root_idx);
+    } else {
+        s_pattern.subgenre = (current_genre_idx == 0) ? SUBGENRE_DETROIT_LEAD : SUBGENRE_INDUSTRIAL_LEAD;
+        s_pattern.root_note = (uint8_t)(60 + current_root_idx);
     }
-    pattern_init(&s_pattern, sub, root, 130, 16);
-    pattern_generate(&s_pattern); // Живой рандом
+    s_pattern.scale  = (scale_type_t)current_scale_idx;
+    s_pattern.bpm    = (uint8_t)current_bpm;
+    s_pattern.length = (uint8_t)current_len;
+
+    if (g_selected_step >= s_pattern.length) g_selected_step = s_pattern.length - 1;
+    if (g_selected_step < 0) g_selected_step = 0;
+}
+
+// Изменение значения выбранного параметра на delta кликов энкодера
+static void menu_change_value(int delta) {
+    int step = (delta > 0) ? 1 : -1;
+    switch (g_menu_sel) {
+        case 0: current_mode_idx  = wrap_int(current_mode_idx  + step, 0, 1);   break; // Bass/Lead
+        case 1: current_genre_idx = wrap_int(current_genre_idx + step, 0, 1);   break; // Detroit/Industrial
+        case 2: current_root_idx  = wrap_int(current_root_idx  + step, 0, 11);  break; // C..B
+        case 3: current_scale_idx = wrap_int(current_scale_idx + step, 0, 3);   break; // MAJ/MIN/DOR/FRG
+        case 4: current_bpm       = wrap_int(current_bpm       + step, 60, 180); break; // BPM
+        case 5: current_len       = wrap_int(current_len       + step, 4, 64);   break; // длина 4..64
+        default: break;
+    }
+    menu_apply_to_pattern();
+    ESP_LOGI(TAG, "MENU sel=%d mode=%d gen=%d root=%d scale=%d bpm=%d len=%d",
+             g_menu_sel, current_mode_idx, current_genre_idx,
+             current_root_idx, current_scale_idx, current_bpm, current_len);
+}
+
+// Перегенерация паттерна строго по настройкам из меню
+void regenerate_pattern(void) {
+    subgenre_t sub;
+    uint8_t root;
+    if (current_mode_idx == 0) { // Bass
+        sub  = (current_genre_idx == 0) ? SUBGENRE_DETROIT_BASS : SUBGENRE_INDUSTRIAL_BASS;
+        root = (uint8_t)(36 + current_root_idx);
+    } else {                      // Lead
+        sub  = (current_genre_idx == 0) ? SUBGENRE_DETROIT_LEAD : SUBGENRE_INDUSTRIAL_LEAD;
+        root = (uint8_t)(60 + current_root_idx);
+    }
+
+    pattern_set_forced_scale(current_scale_idx); // лад берем из меню, а не случайный
+    pattern_init(&s_pattern, sub, root, (uint8_t)current_bpm, (uint8_t)current_len);
+    pattern_generate(&s_pattern);
+
     g_selected_step = 0;
     backup_note = -1;
 }
@@ -88,8 +150,9 @@ void edit_note(int delta) {
     if (g_selected_step >= s_pattern.length) return;
     
     int8_t *note = &s_pattern.notes[g_selected_step];
-    int8_t min_note = 24;
-    int8_t max_note = 48;
+    // Диапазон зависит от режима: бас 24..48, лид 48..84
+    int8_t min_note = (current_mode_idx == 0) ? 24 : 48;
+    int8_t max_note = (current_mode_idx == 0) ? 48 : 84;
     
     if (*note == -1) {
         if (delta > 0) *note = s_pattern.root_note;
@@ -100,6 +163,7 @@ void edit_note(int delta) {
         else *note = next;
     }
     backup_note = -1; // Сбрасываем бэкап при ручном изменении
+    ESP_LOGI(TAG, "EDIT step=%d note=%d", g_selected_step, *note);
 }
 
 void input_task(void *pvParameters) {
@@ -109,28 +173,60 @@ void input_task(void *pvParameters) {
         
         // --- ЭНКОДЕР ---
         btn_event_t ev = encoder_get_button_event();
-        if (ev == BTN_CLICK) {
-            g_edit_mode = !g_edit_mode;
-            if (g_edit_mode) g_is_playing = false;
-            ESP_LOGI(TAG, "ENC CLICK");
-        } else if (ev == BTN_LONG_PRESS) {
-            g_edit_mode = false;
-            g_is_playing = !g_is_playing;
-            ESP_LOGI(TAG, "ENC LONG PRESS");
-        }
-
         int delta = encoder_get_delta();
-        if (delta != 0) {
-            if (g_edit_mode && !g_is_playing) {
-                edit_note(-delta);
-            } else {
-                g_selected_step -= delta; 
-                if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
-                if (g_selected_step >= s_pattern.length) g_selected_step = 0;
+
+        if (g_menu_active) {
+            // ===== РЕЖИМ МЕНЮ =====
+            if (ev == BTN_CLICK) {
+                g_menu_edit = !g_menu_edit; // вход/выход из редактирования параметра
+                ESP_LOGI(TAG, "MENU %s", g_menu_edit ? "EDIT" : "SELECT");
+            }
+            if (delta != 0) {
+                // В меню инвертируем направление, как и в остальных режимах
+                if (g_menu_edit) {
+                    menu_change_value(-delta);   // меняем значение выбранного параметра
+                } else {
+                    // листаем ячейки меню
+                    g_menu_sel = wrap_int(g_menu_sel - delta, 0, MENU_CELLS - 1);
+                }
+            }
+        } else {
+            // ===== РЕЖИМ ИГРЫ / ПРАВКИ НОТ =====
+            if (ev == BTN_CLICK) {
+                // Вход/выход из правки нот. Паттерн НЕ останавливаем.
+                g_edit_mode = !g_edit_mode;
+                ESP_LOGI(TAG, "ENC CLICK (%s)", g_edit_mode ? "EDIT" : "NORMAL");
+            } else if (ev == BTN_LONG_PRESS) {
+                if (g_edit_mode) {
+                    // Долгое нажатие в Edit: удалить ноту / вернуть удаленную
+                    int8_t *note = &s_pattern.notes[g_selected_step];
+                    if (*note != -1) {
+                        backup_note = *note;
+                        *note = -1;
+                        ESP_LOGI(TAG, "ENC LONG: нота удалена");
+                    } else if (backup_note != -1) {
+                        *note = backup_note;
+                        backup_note = -1;
+                        ESP_LOGI(TAG, "ENC LONG: нота возвращена");
+                    }
+                } else {
+                    g_is_playing = !g_is_playing;
+                    ESP_LOGI(TAG, "ENC LONG PRESS");
+                }
+            }
+
+            if (delta != 0) {
+                if (g_edit_mode) {
+                    edit_note(-delta);   // правим ноту на лету, в том числе во время игры
+                } else {
+                    g_selected_step -= delta; 
+                    if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
+                    if (g_selected_step >= s_pattern.length) g_selected_step = 0;
+                }
             }
         }
 
-        // --- ФИЗИЧЕСКИЕ КНОПКИ (с отладочными логами) ---
+        // --- ФИЗИЧЕСКИЕ КНОПКИ ---
         if (buttons_pressed(BTN_PLAY)) {
             ESP_LOGI(TAG, ">>> [GPIO 7] PLAY/STOP");
             g_edit_mode = false;
@@ -138,38 +234,13 @@ void input_task(void *pvParameters) {
         }
         if (buttons_pressed(BTN_GENERATE)) {
             ESP_LOGI(TAG, ">>> [GPIO 15] GENERATE");
-            regenerate_pattern();
+            regenerate_pattern(); // перегенерация строго по настройкам из меню
         }
-        if (buttons_pressed(BTN_MODE)) {
-            ESP_LOGI(TAG, ">>> [GPIO 16] MODE");
-            current_mode_idx = (current_mode_idx + 1) % 2;
-            regenerate_pattern();
-        }
-        if (buttons_pressed(BTN_GENRE)) {
-            ESP_LOGI(TAG, ">>> [GPIO 18] GENRE");
-            current_genre_idx = (current_genre_idx + 1) % 2;
-            regenerate_pattern();
-        }
-        if (buttons_pressed(BTN_ROOT)) {
-            ESP_LOGI(TAG, ">>> [GPIO 19] ROOT");
-            // Пока не меняем тональность принудительно, просто перегенерируем
-            regenerate_pattern();
-        }
-        if (buttons_pressed(BTN_SCALE)) {
-            ESP_LOGI(TAG, ">>> [GPIO 20] SCALE");
-            regenerate_pattern(); 
-        }
-        if (buttons_pressed(BTN_DELETE) && g_edit_mode && !g_is_playing) {
-            int8_t *note = &s_pattern.notes[g_selected_step];
-            if (*note != -1) {
-                backup_note = *note; 
-                *note = -1;          
-                ESP_LOGI(TAG, ">>> [GPIO 21] DELETE (Нота удалена)");
-            } else if (backup_note != -1) {
-                *note = backup_note; 
-                ESP_LOGI(TAG, ">>> [GPIO 21] RESTORE (Нота возвращена)");
-                backup_note = -1;
-            }
+        if (buttons_pressed(BTN_MODE)) {   // физически это кнопка MENU (GPIO16)
+            g_menu_active = !g_menu_active;
+            g_menu_edit = false;
+            if (g_menu_active) g_edit_mode = false; // выходим из правки нот
+            ESP_LOGI(TAG, ">>> [GPIO 16] MENU %s", g_menu_active ? "ON" : "OFF");
         }
 
         vTaskDelay(pdMS_TO_TICKS(10)); 
@@ -181,8 +252,6 @@ void app_main(void) {
     display_init();
     encoder_init();
     buttons_init();
-
-    regenerate_pattern(); // Генерируем первый паттерн
 
     gpio_config_t led_conf = {
         .pin_bit_mask = (1ULL << LED_BPM_PIN),

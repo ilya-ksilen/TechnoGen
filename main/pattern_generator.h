@@ -40,6 +40,11 @@ typedef struct {
 void pattern_init(pattern_t *pat, subgenre_t sub, uint8_t root_note, uint8_t bpm, uint8_t length);
 void pattern_generate(pattern_t *pat);
 void pattern_generate_seeded(pattern_t *pat, uint32_t seed);
+
+// Принудительно задать лад для генерации (выбор из меню):
+//   -1        - лад выбирается случайно по SCALE_PROBS (поведение по умолчанию)
+//   0..3      - SCALE_MAJOR / SCALE_MINOR / SCALE_DOR / SCALE_FRIG
+void pattern_set_forced_scale(int scale);
 const char *midi_note_name(uint8_t note);
 const char *subgenre_name(subgenre_t s);
 const char *scale_name(scale_type_t s);

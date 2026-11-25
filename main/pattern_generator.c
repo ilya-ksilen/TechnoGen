@@ -262,6 +262,9 @@ static void generate_bar(pattern_t *pat, uint8_t bar_start, int8_t *buffer_note)
     const int8_t *scale = get_scale(pat->scale, &scale_len);
 
     for (uint8_t step = 0; step < 16; step++) {
+        // Длина паттерна может быть не кратна 16 - не выходим за её пределы
+        if ((int)(bar_start + step) >= (int)pat->length) break;
+
         // 1) Бросок плотности
         if (random_float() > DENSITY[pat->subgenre][step]) {
             pat->notes[bar_start + step] = -1;
@@ -311,6 +314,15 @@ void pattern_init(pattern_t *pat, subgenre_t sub, uint8_t root_note,
     for (uint8_t i = 0; i < MAX_PATTERN_STEPS; i++) pat->notes[i] = -1;
 }
 
+// Фиксированный лад: -1 = случайный выбор (по умолчанию), 0..3 = задан пользователем
+static int s_forced_scale = -1;
+
+void pattern_set_forced_scale(int scale)
+{
+    if (scale < -1 || scale >= (int)SCALE_COUNT) return;
+    s_forced_scale = scale;
+}
+
 static void generate_common(pattern_t *pat)
 {
     if (pat->length == 0 || pat->length > MAX_PATTERN_STEPS) {
@@ -318,17 +330,23 @@ static void generate_common(pattern_t *pat)
         return;
     }
 
-    // 1) Бросок лада по SCALE_PROBS
-    const float *probs = SCALE_PROBS[pat->subgenre];
-    pat->scale = (scale_type_t)weighted_index(probs, SCALE_COUNT);
-    ESP_LOGI(TAG, "Выбран лад: %s", scale_name(pat->scale));
+    // 1) Лад: либо заданный вручную (меню), либо бросок по SCALE_PROBS
+    if (s_forced_scale >= 0) {
+        pat->scale = (scale_type_t)s_forced_scale;
+        ESP_LOGI(TAG, "Лад задан вручную: %s", scale_name(pat->scale));
+    } else {
+        const float *probs = SCALE_PROBS[pat->subgenre];
+        pat->scale = (scale_type_t)weighted_index(probs, SCALE_COUNT);
+        ESP_LOGI(TAG, "Выбран лад: %s", scale_name(pat->scale));
+    }
 
     // 2) Начальная относительная нота
     int8_t buffer_note = start_note(pat->scale);
 
-    // 3) Генерируем по 16 шагов, пока не наберём length
+    // 3) Генерируем тактами по 16 шагов, пока не покроем length
+    //    (length может быть любым, например 14 -> генерируем один такт, обрежется по length)
     pat->note_count = 0;
-    uint8_t bars = pat->length / 16;
+    uint8_t bars = (uint8_t)((pat->length + 15) / 16);
     for (uint8_t b = 0; b < bars; b++) {
         generate_bar(pat, b * 16, &buffer_note);
     }
