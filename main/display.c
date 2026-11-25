@@ -18,13 +18,26 @@ static const char *TAG = "DISPLAY";
 #define PIN_NUM_DC   9
 #define PIN_NUM_RST  8
 
-#define PHYS_H 128
-#define PHYS_V 160
-#define LOGIC_H 160
-#define LOGIC_V 128
+// ST7735 имеет видеопамять (GRAM) 132x162, а видимая область стекла - 128x160.
+// Пишем кадр ЦЕЛИКОМ во весь GRAM: тогда незаписанных "старых" пикселей не остается
+// и цветные полосы по краям физически не могут появиться.
+#define GRAM_W 132
+#define GRAM_H 162
+
+// Логический экран устройства - ландшафт 160x128
+#define LOGIC_W 160
+#define LOGIC_H 128
+
+// Калибровка положения картинки внутри GRAM.
+// 0/0 - штатное положение. Если по краю видна черная кромка, сдвигаем картинку:
+// GRAM_SHIFT_X: -4..4, GRAM_SHIFT_Y: -2..2
+// GRAM_SHIFT_Y = -1: сдвигает картинку на 1 px влево по виду,
+// чтобы правый край рамки выделения не обрезался о край стекла.
+#define GRAM_SHIFT_X 0
+#define GRAM_SHIFT_Y -1
 
 static lcd_st7735_t *lcd_handle = NULL;
-static uint16_t framebuffer[PHYS_H * PHYS_V];
+static uint16_t framebuffer[GRAM_W * GRAM_H];
 
 // Цвета Digitakt
 #define COLOR_BG          0x0000 // Черный
@@ -37,11 +50,15 @@ static uint16_t framebuffer[PHYS_H * PHYS_V];
 #define COLOR_MENU_SEL    0x001F // Синий фон активной ячейки меню
 
 static inline void draw_pixel_rot(int lx, int ly, uint16_t color) {
-    if (lx >= 0 && lx < LOGIC_H && ly >= 0 && ly < LOGIC_V) {
-        int px = PHYS_H - 1 - ly; 
-        int py = lx;
-        framebuffer[py * PHYS_H + px] = color;
-    }
+    if (lx < 0 || lx >= LOGIC_W || ly < 0 || ly >= LOGIC_H) return;
+
+    // Логика -> адрес GRAM. При ROTATION_0 библиотека ставит MADCTL = MX|MY,
+    // поэтому обе оси зеркальны: физический столбец = 131 - px, строка = 161 - py.
+    int px = (LOGIC_H - 1) - ly + GRAM_SHIFT_X;
+    int py = 2 + lx + GRAM_SHIFT_Y;
+
+    if (px >= 0 && px < GRAM_W && py >= 0 && py < GRAM_H)
+        framebuffer[py * GRAM_W + px] = color;
 }
 
 static const uint8_t font5x7[][5] = {
@@ -124,7 +141,7 @@ static void draw_bottom_bar(const pattern_t *pat, bool edit_mode) {
     snprintf(vals[4], sizeof(vals[4]), "%d", pat->bpm);
     snprintf(vals[5], sizeof(vals[5]), "%d", pat->length);
 
-    const int bar_y  = LOGIC_V - 25; // панель 25 px
+    const int bar_y  = LOGIC_H - 25; // панель 25 px
     const int cell_w = 26;           // шаг между ячейками
     const int box_w  = 24;           // ширина подсветки
     const int box_y  = bar_y + 1;
@@ -161,14 +178,14 @@ static void draw_bottom_bar(const pattern_t *pat, bool edit_mode) {
 void display_init(void) {
     spi_bus_config_t buscfg = {
         .mosi_io_num = PIN_NUM_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_NUM_CLK,
-        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = PHYS_H * PHYS_V * 2,
+        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = GRAM_W * GRAM_H * 2,
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
     lcd_st7735_config_t lcd_cfg = {
         .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
-        .width = PHYS_H, .height = PHYS_V,
-        .x_offset = 2, .y_offset = 2,      
+        .width = GRAM_W, .height = GRAM_H,   // координаты = весь GRAM 132x162
+        .x_offset = 0, .y_offset = 0,        // смещения не нужны: пишем весь GRAM
         .color_order = LCD_ST7735_COLOR_ORDER_RGB, .invert_color = false,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
@@ -176,15 +193,15 @@ void display_init(void) {
 }
 
 void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_step, bool edit_mode) {
-    // 1. Очистка фона
-    for(int i = 0; i < PHYS_H * PHYS_V; i++) framebuffer[i] = COLOR_BG;
+    // 1. Очистка фона - чистим весь GRAM, а не только логический экран
+    for(int i = 0; i < GRAM_W * GRAM_H; i++) framebuffer[i] = COLOR_BG;
 
     int cols = 8;
     int rows = (pat->length + cols - 1) / cols;
     if (rows == 0) rows = 1;
     
-    int grid_h = LOGIC_V - 25; 
-    int box_w = LOGIC_H / cols; 
+    int grid_h = LOGIC_H - 25; 
+    int box_w = LOGIC_W / cols; 
     int box_h = grid_h / rows;  
     
     // 2. Отрисовка сетки шагов
@@ -216,7 +233,7 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
     // --- 3. НИЖНЯЯ ПАНЕЛЬ-МЕНЮ ---
     draw_bottom_bar(pat, edit_mode);
 
-    // 4. Отправка на экран
-    lcd_st7735_draw_bitmap(lcd_handle, 0, 0, PHYS_H, PHYS_V, framebuffer);
+    // 4. Отправка на экран - отправляем весь GRAM (132x162)
+    lcd_st7735_draw_bitmap(lcd_handle, 0, 0, GRAM_W, GRAM_H, framebuffer);
     vTaskDelay(pdMS_TO_TICKS(5)); 
 }
