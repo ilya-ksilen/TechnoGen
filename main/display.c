@@ -34,6 +34,7 @@ static uint16_t framebuffer[PHYS_H * PHYS_V];
 #define COLOR_STEP_PLAY   0xF800 // Красный играющий
 #define COLOR_SELECT      0xFFFF // Белая рамка
 #define COLOR_EDIT        0xF800 // Красный текст
+#define COLOR_MENU_SEL    0x001F // Синий фон активной ячейки меню
 
 static inline void draw_pixel_rot(int lx, int ly, uint16_t color) {
     if (lx >= 0 && lx < LOGIC_H && ly >= 0 && ly < LOGIC_V) {
@@ -64,6 +65,99 @@ static void draw_string(int x, int y, const char *str, uint16_t color) {
     while (*str) { draw_char(x, y, *str, color); x += 6; str++; }
 }
 
+// --- Вспомогательная заливка прямоугольника ---
+static void fill_rect(int x0, int y0, int w, int h, uint16_t color) {
+    for (int y = y0; y < y0 + h; y++)
+        for (int x = x0; x < x0 + w; x++)
+            draw_pixel_rot(x, y, color);
+}
+
+// --- Строка по центру ячейки (шрифт 5x7, шаг 6 px) ---
+static void draw_string_center(int cx, int y, const char *str, uint16_t color) {
+    int w = 0;
+    for (const char *p = str; *p; p++) w += 6;
+    if (w > 0) w -= 1;               // последний символ без правого отступа
+    draw_string(cx - w / 2, y, str, color);
+}
+
+// ================== СОСТОЯНИЕ МЕНЮ НАСТРОЕК ==================
+#define MENU_CELLS 6
+
+static int  s_menu_sel     = 0;     // активная ячейка (0..MENU_CELLS-1)
+static bool s_menu_editing = false; // true = редактируем значение
+static bool s_menu_active  = false; // true = меню открыто
+
+void display_set_menu_state(int sel, bool editing, bool in_menu) {
+    if (sel < 0) sel = 0;
+    if (sel >= MENU_CELLS) sel = MENU_CELLS - 1;
+    s_menu_sel     = sel;
+    s_menu_editing = editing;
+    s_menu_active  = in_menu;
+}
+
+// ================== НИЖНЯЯ ПАНЕЛЬ-МЕНЮ ==================
+// Ячейки: MOD (Bass/Lead), GEN (Detroit/Industrial), KEY (тональность),
+//         SCL (лад), BPM, LEN (количество шагов)
+static void draw_bottom_bar(const pattern_t *pat, bool edit_mode) {
+    static const char *note_names[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+
+    // Режим и жанр берем из subgenre (а не из высоты ноты - так надежнее)
+    bool is_lead = (pat->subgenre == SUBGENRE_DETROIT_LEAD || pat->subgenre == SUBGENRE_INDUSTRIAL_LEAD);
+    bool is_ind  = (pat->subgenre == SUBGENRE_INDUSTRIAL_BASS || pat->subgenre == SUBGENRE_INDUSTRIAL_LEAD);
+
+    const char *labels[MENU_CELLS] = {"MOD", "GEN", "KEY", "SCL", "BPM", "LEN"};
+    char vals[MENU_CELLS][5];       // 4 символа + '\0'
+
+    snprintf(vals[0], sizeof(vals[0]), "%s", is_lead ? "LED" : "BAS");
+    snprintf(vals[1], sizeof(vals[1]), "%s", is_ind ? "IND" : "DET");
+    snprintf(vals[2], sizeof(vals[2]), "%s", note_names[pat->root_note % 12]);
+
+    const char *sc = "---";
+    switch (pat->scale) {
+        case SCALE_MAJOR: sc = "MAJ"; break;
+        case SCALE_MINOR: sc = "MIN"; break;
+        case SCALE_DOR:   sc = "DOR"; break;
+        case SCALE_FRIG:  sc = "FRG"; break;
+        default:          sc = "---"; break;
+    }
+    snprintf(vals[3], sizeof(vals[3]), "%s", sc);
+    snprintf(vals[4], sizeof(vals[4]), "%d", pat->bpm);
+    snprintf(vals[5], sizeof(vals[5]), "%d", pat->length);
+
+    const int bar_y  = LOGIC_V - 25; // панель 25 px
+    const int cell_w = 26;           // шаг между ячейками
+    const int box_w  = 24;           // ширина подсветки
+    const int box_y  = bar_y + 1;
+    const int box_h  = 23;
+
+    for (int i = 0; i < MENU_CELLS; i++) {
+        int x0 = i * cell_w + 1;
+
+        bool active = s_menu_active && (i == s_menu_sel);
+        uint16_t lcol = COLOR_TEXT;   // цвет подписи
+        uint16_t vcol = COLOR_TEXT;   // цвет значения
+
+        if (active) {
+            if (s_menu_editing) {
+                // Режим редактирования: белый фон, черный текст
+                fill_rect(x0, box_y, box_w, box_h, COLOR_SELECT);
+                lcol = COLOR_BG;
+                vcol = COLOR_BG;
+            } else {
+                // Просто выбранная ячейка: синий фон, желтый текст
+                fill_rect(x0, box_y, box_w, box_h, COLOR_MENU_SEL);
+            }
+        }
+
+        int cx = x0 + box_w / 2;
+        draw_string_center(cx, box_y + 2,  labels[i], lcol);
+        draw_string_center(cx, box_y + 12, vals[i],   vcol);
+    }
+
+    // Ручное редактирование ноты (бывший "EDIT" в нижней панели)
+    if (edit_mode) draw_string(2, 2, "EDIT", COLOR_EDIT);
+}
+
 void display_init(void) {
     spi_bus_config_t buscfg = {
         .mosi_io_num = PIN_NUM_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_NUM_CLK,
@@ -74,7 +168,7 @@ void display_init(void) {
     lcd_st7735_config_t lcd_cfg = {
         .spi_host = SPI2_HOST, .pin_cs = PIN_NUM_CS, .pin_dc = PIN_NUM_DC, .pin_rst = PIN_NUM_RST,
         .width = PHYS_H, .height = PHYS_V,
-        .x_offset = 1, .y_offset = 2,      
+        .x_offset = 2, .y_offset = 2,      
         .color_order = LCD_ST7735_COLOR_ORDER_RGB, .invert_color = false,
     };
     ESP_ERROR_CHECK(lcd_st7735_new(&lcd_cfg, &lcd_handle));
@@ -119,44 +213,8 @@ void display_draw_pattern(const pattern_t *pat, int playing_step, int selected_s
         }
     }
 
-    // --- 3. НИЖНЯЯ ПАНЕЛЬ С ТЕКСТОМ ---
-    int text_y = LOGIC_V - 15;
-    char buf[32];
-    
-    // Массив с названиями нот (без октавы)
-    const char* note_names[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-    const char* root_str = note_names[pat->root_note % 12];
-
-    // Сокращенные названия ладов
-    const char* scale_short = "MIN";
-    switch(pat->scale) {
-        case SCALE_MAJOR: scale_short = "MAJ"; break;
-        case SCALE_MINOR: scale_short = "MIN"; break;
-        case SCALE_DOR:   scale_short = "DOR"; break;
-        case SCALE_FRIG:  scale_short = "FRG"; break;
-        default:          scale_short = "UNK"; break;
-    }
-
-    // 1. Режим (BASS/LEAD) - фиксировано на X=2
-    draw_string(2, text_y, (pat->root_note < 50) ? "BASS" : "LEAD", COLOR_TEXT);
-
-    // 2. Нота (Root) - фиксировано на X=28
-    draw_string(28, text_y, root_str, COLOR_TEXT);
-
-    // 3. Лад (Scale) - фиксировано на X=42
-    draw_string(42, text_y, scale_short, COLOR_TEXT);
-
-    // 4. BPM - фиксировано на X=65
-    snprintf(buf, sizeof(buf), "%dbpm", pat->bpm);
-    draw_string(65, text_y, buf, COLOR_TEXT);
-
-    // 5. Шаги или EDIT - фиксировано на X=105
-    if (edit_mode) {
-        draw_string(105, text_y, "EDIT", COLOR_EDIT); 
-    } else {
-        snprintf(buf, sizeof(buf), %d, pat->length);
-        draw_string(105, text_y, buf, COLOR_TEXT);
-    }
+    // --- 3. НИЖНЯЯ ПАНЕЛЬ-МЕНЮ ---
+    draw_bottom_bar(pat, edit_mode);
 
     // 4. Отправка на экран
     lcd_st7735_draw_bitmap(lcd_handle, 0, 0, PHYS_H, PHYS_V, framebuffer);
