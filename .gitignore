@@ -103,3 +103,9 @@ markov.py
 __pycache__
 venv/
 >>>>>>> 2059bb2d98cac5f5c7e641c682987b4a922a2b0b
+
+# IDE and tool configurations
+.devcontainer/
+.vscode/
+.clangd
+dependencies.lock
