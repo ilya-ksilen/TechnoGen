@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # macOS
 .DS_Store
 .AppleDouble
@@ -96,3 +97,9 @@ Desktop.ini
 # Compiler caches
 .cache/
 .ccache/
+=======
+.env
+markov.py
+__pycache__
+venv/
+>>>>>>> 2059bb2d98cac5f5c7e641c682987b4a922a2b0b
