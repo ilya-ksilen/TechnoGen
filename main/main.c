@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "pattern_generator.h"
 #include "midi_out.h"
@@ -34,6 +35,14 @@ static volatile bool g_menu_active = false; // меню открыто
 static volatile bool g_menu_edit   = false; // редактируем значение выбранной ячейки
 static volatile int  g_menu_sel    = 0;     // выбранная ячейка 0..MENU_CELLS-1
 
+// --- Мьютекс защиты s_pattern ---
+// Правило: критическая секция должна быть КОРОТКОЙ (копируем нужные поля,
+// но никогда не держим блокировку во время SPI-отрисовки или vTaskDelay).
+static SemaphoreHandle_t s_pat_mutex = NULL;
+
+static inline void pat_lock(void)   { if (s_pat_mutex) xSemaphoreTake(s_pat_mutex, portMAX_DELAY); }
+static inline void pat_unlock(void) { if (s_pat_mutex) xSemaphoreGive(s_pat_mutex); }
+
 void midi_task(void *pvParameters) {
     int8_t last_note = -1;
 
@@ -46,18 +55,29 @@ void midi_task(void *pvParameters) {
             continue;
         }
 
-        for (uint8_t i = 0; i < s_pattern.length; i++) {
+        for (uint8_t i = 0; i < MAX_PATTERN_STEPS; i++) {
             if (!g_is_playing) break;
+
+            // Короткая критическая секция: забираем только нужные поля паттерна
+            pat_lock();
+            uint8_t len = s_pattern.length;
+            uint8_t bpm = s_pattern.bpm;
+            int8_t  note = (i < len) ? s_pattern.notes[i] : -1;
+            pat_unlock();
+
+            if (i >= len) break;   // конец паттерна (или его укоротили на ходу)
+
             g_current_step = i;
 
             // BPM пересчитываем на каждом шаге: изменение BPM в меню применяется сразу
-            uint32_t step_ms = 60000u / (uint32_t)s_pattern.bpm / 4u;
+            if (bpm < 30) bpm = 30;                 // защита от деления на 0
+            uint32_t step_ms = 60000u / (uint32_t)bpm / 4u;
             if (step_ms < 21) step_ms = 21;
 
             if (last_note != -1) midi_send_note_off((uint8_t)last_note);
-            if (s_pattern.notes[i] != -1) {
-                midi_send_note_on((uint8_t)s_pattern.notes[i], 100);
-                last_note = s_pattern.notes[i];
+            if (note != -1) {
+                midi_send_note_on((uint8_t)note, 100);
+                last_note = note;
             }
             
             // --- ЛОГИКА СВЕТОДИОДА ---
@@ -77,8 +97,16 @@ void midi_task(void *pvParameters) {
 
 void display_task(void *pvParameters) {
     while (1) {
+        // Снимок состояния под мьютексом: рисуем по копии, блокировку не держим
+        pattern_t snapshot;
+        pat_lock();
+        snapshot = s_pattern;
+        int  sel = g_selected_step;
+        bool ed  = g_edit_mode;
+        pat_unlock();
+
         display_set_menu_state(g_menu_sel, g_menu_edit, g_menu_active);
-        display_draw_pattern(&s_pattern, g_current_step, g_selected_step, g_edit_mode);
+        display_draw_pattern(&snapshot, g_current_step, sel, ed);
         vTaskDelay(pdMS_TO_TICKS(33)); 
     }
 }
@@ -93,6 +121,7 @@ static int wrap_int(int v, int lo, int hi) {
 
 // Перенос настроек из меню в s_pattern (ноты не трогаем - они обновятся при GENERATE)
 static void menu_apply_to_pattern(void) {
+    pat_lock();
     if (current_mode_idx == 0) {
         s_pattern.subgenre = (current_genre_idx == 0) ? SUBGENRE_DETROIT_BASS : SUBGENRE_INDUSTRIAL_BASS;
         s_pattern.root_note = (uint8_t)(36 + current_root_idx);
@@ -106,6 +135,7 @@ static void menu_apply_to_pattern(void) {
 
     if (g_selected_step >= s_pattern.length) g_selected_step = s_pattern.length - 1;
     if (g_selected_step < 0) g_selected_step = 0;
+    pat_unlock();
 }
 
 // Изменение значения выбранного параметра на delta кликов энкодера
@@ -138,32 +168,44 @@ void regenerate_pattern(void) {
         root = (uint8_t)(60 + current_root_idx);
     }
 
+    // Генерируем в локальный буфер и публикуем под мьютексом целиком,
+    // чтобы другие задачи никогда не увидели полуобновленный паттерн.
+    pattern_t tmp;
     pattern_set_forced_scale(current_scale_idx); // лад берем из меню, а не случайный
-    pattern_init(&s_pattern, sub, root, (uint8_t)current_bpm, (uint8_t)current_len);
-    pattern_generate(&s_pattern);
+    pattern_init(&tmp, sub, root, (uint8_t)current_bpm, (uint8_t)current_len);
+    pattern_generate(&tmp);
 
+    pat_lock();
+    s_pattern = tmp;
     g_selected_step = 0;
     backup_note = -1;
+    pat_unlock();
 }
 
 void edit_note(int delta) {
-    if (g_selected_step >= s_pattern.length) return;
-    
-    int8_t *note = &s_pattern.notes[g_selected_step];
-    // Диапазон зависит от режима: бас 24..48, лид 48..84
-    int8_t min_note = (current_mode_idx == 0) ? 24 : 48;
-    int8_t max_note = (current_mode_idx == 0) ? 48 : 84;
-    
-    if (*note == -1) {
-        if (delta > 0) *note = s_pattern.root_note;
-    } else {
-        int8_t next = get_next_scale_note(*note, s_pattern.root_note, s_pattern.scale, delta > 0 ? 1 : -1);
-        if (next < min_note) *note = min_note;
-        else if (next > max_note) *note = max_note;
-        else *note = next;
+    int8_t new_note = -1;
+
+    pat_lock();
+    if (g_selected_step < s_pattern.length) {
+        int8_t *note = &s_pattern.notes[g_selected_step];
+        // Диапазон зависит от режима: бас 24..48, лид 48..84
+        int8_t min_note = (current_mode_idx == 0) ? 24 : 48;
+        int8_t max_note = (current_mode_idx == 0) ? 48 : 84;
+
+        if (*note == -1) {
+            if (delta > 0) *note = (int8_t)s_pattern.root_note;
+        } else {
+            int8_t next = get_next_scale_note(*note, s_pattern.root_note, s_pattern.scale, delta > 0 ? 1 : -1);
+            if (next < min_note) *note = min_note;
+            else if (next > max_note) *note = max_note;
+            else *note = next;
+        }
+        backup_note = -1; // Сбрасываем бэкап при ручном изменении
+        new_note = *note;
     }
-    backup_note = -1; // Сбрасываем бэкап при ручном изменении
-    ESP_LOGI(TAG, "EDIT step=%d note=%d", g_selected_step, *note);
+    pat_unlock();
+
+    ESP_LOGI(TAG, "EDIT step=%d note=%d", g_selected_step, new_note);
 }
 
 void input_task(void *pvParameters) {
@@ -199,16 +241,23 @@ void input_task(void *pvParameters) {
             } else if (ev == BTN_LONG_PRESS) {
                 if (g_edit_mode) {
                     // Долгое нажатие в Edit: удалить ноту / вернуть удаленную
-                    int8_t *note = &s_pattern.notes[g_selected_step];
-                    if (*note != -1) {
-                        backup_note = *note;
-                        *note = -1;
-                        ESP_LOGI(TAG, "ENC LONG: нота удалена");
-                    } else if (backup_note != -1) {
-                        *note = backup_note;
-                        backup_note = -1;
-                        ESP_LOGI(TAG, "ENC LONG: нота возвращена");
+                    bool deleted = false, restored = false;
+                    pat_lock();
+                    if (g_selected_step < s_pattern.length) {
+                        int8_t *note = &s_pattern.notes[g_selected_step];
+                        if (*note != -1) {
+                            backup_note = *note;
+                            *note = -1;
+                            deleted = true;
+                        } else if (backup_note != -1) {
+                            *note = backup_note;
+                            backup_note = -1;
+                            restored = true;
+                        }
                     }
+                    pat_unlock();
+                    if (deleted)  ESP_LOGI(TAG, "ENC LONG: нота удалена");
+                    if (restored) ESP_LOGI(TAG, "ENC LONG: нота возвращена");
                 } else {
                     g_is_playing = !g_is_playing;
                     ESP_LOGI(TAG, "ENC LONG PRESS");
@@ -252,6 +301,10 @@ void app_main(void) {
     display_init();
     encoder_init();
     buttons_init();
+
+    // Мьютекс защиты s_pattern между задачами input / midi / display
+    s_pat_mutex = xSemaphoreCreateMutex();
+    if (s_pat_mutex == NULL) ESP_LOGE(TAG, "Не удалось создать мьютекс паттерна!");
 
     gpio_config_t led_conf = {
         .pin_bit_mask = (1ULL << LED_BPM_PIN),
