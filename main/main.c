@@ -27,7 +27,13 @@ static int current_root_idx  = 0;  // 0=C, 1=C#...
 static int current_scale_idx = SCALE_MINOR; // 0=MAJ, 1=MIN, 2=DOR, 3=FRG
 static int current_bpm       = 130;         // 60..180
 static int current_len       = 16;          // 4..64
-static int8_t backup_note = -1;   // Для функции Undo (возврат ноты)
+// Undo удалённых нот - СВОЙ для каждого шага (раньше был один общий backup_note,
+// из-за чего правка ноты на другом шаге затирала бэкап и вернуть ноту было нельзя).
+static int8_t s_deleted_note[MAX_PATTERN_STEPS];
+
+static void clear_deleted_notes(void) {
+    for (int i = 0; i < MAX_PATTERN_STEPS; i++) s_deleted_note[i] = -1;
+}
 
 // --- Состояние меню настроек (ячейки: MOD, GEN, KEY, SCL, BPM, LEN) ---
 #define MENU_CELLS 6
@@ -42,6 +48,22 @@ static SemaphoreHandle_t s_pat_mutex = NULL;
 
 static inline void pat_lock(void)   { if (s_pat_mutex) xSemaphoreTake(s_pat_mutex, portMAX_DELAY); }
 static inline void pat_unlock(void) { if (s_pat_mutex) xSemaphoreGive(s_pat_mutex); }
+
+// --- Статическое выделение памяти (без heap, по ТЗ) ---
+// Стеки, TCB и мьютекс лежат в .bss и известны на этапе компиляции.
+// ВАЖНО: ESP-IDF считает ulStackDepth В БАЙТАХ (проверено на железе: 1024 -> 1 KB -> overflow).
+#define TASK_STACK_BYTES 4096             // 4 KB на задачу - столько же, сколько было у xTaskCreate
+
+static StaticTask_t s_midi_tcb, s_display_tcb, s_input_tcb;
+static StackType_t  s_midi_stack[TASK_STACK_BYTES / sizeof(StackType_t)];    // 1024 слова = 4 KB
+static StackType_t  s_display_stack[TASK_STACK_BYTES / sizeof(StackType_t)];
+static StackType_t  s_input_stack[TASK_STACK_BYTES / sizeof(StackType_t)];
+
+static StaticSemaphore_t s_pat_mutex_buf;
+
+static TaskHandle_t s_midi_task = NULL;
+static TaskHandle_t s_display_task = NULL;
+static TaskHandle_t s_input_task = NULL;
 
 void midi_task(void *pvParameters) {
     int8_t last_note = -1;
@@ -178,7 +200,7 @@ void regenerate_pattern(void) {
     pat_lock();
     s_pattern = tmp;
     g_selected_step = 0;
-    backup_note = -1;
+    clear_deleted_notes();   // новый паттерн - старое undo неактуально
     pat_unlock();
 }
 
@@ -188,6 +210,7 @@ void edit_note(int delta) {
     pat_lock();
     if (g_selected_step < s_pattern.length) {
         int8_t *note = &s_pattern.notes[g_selected_step];
+        int8_t before = *note;
         // Диапазон зависит от режима: бас 24..48, лид 48..84
         int8_t min_note = (current_mode_idx == 0) ? 24 : 48;
         int8_t max_note = (current_mode_idx == 0) ? 48 : 84;
@@ -200,7 +223,9 @@ void edit_note(int delta) {
             else if (next > max_note) *note = max_note;
             else *note = next;
         }
-        backup_note = -1; // Сбрасываем бэкап при ручном изменении
+        // Undo сбрасываем ТОЛЬКО если нота реально изменилась.
+        // На пустом шаге вращение "вниз" ничего не делает - бэкап должен остаться.
+        if (*note != before) s_deleted_note[g_selected_step] = -1;
         new_note = *note;
     }
     pat_unlock();
@@ -209,9 +234,21 @@ void edit_note(int delta) {
 }
 
 void input_task(void *pvParameters) {
+    TickType_t t_start = xTaskGetTickCount();
+    bool stack_logged = false;
+
     while (1) {
         encoder_update();
         buttons_update();
+
+        // Один раз через 3 секунды печатаем свободный стек всех задач
+        if (!stack_logged && (xTaskGetTickCount() - t_start) > pdMS_TO_TICKS(3000)) {
+            ESP_LOGI(TAG, "Стек свободно (байт): midi=%u display=%u input=%u",
+                     (unsigned)uxTaskGetStackHighWaterMark(s_midi_task),
+                     (unsigned)uxTaskGetStackHighWaterMark(s_display_task),
+                     (unsigned)uxTaskGetStackHighWaterMark(s_input_task));
+            stack_logged = true;
+        }
         
         // --- ЭНКОДЕР ---
         btn_event_t ev = encoder_get_button_event();
@@ -242,22 +279,29 @@ void input_task(void *pvParameters) {
                 if (g_edit_mode) {
                     // Долгое нажатие в Edit: удалить ноту / вернуть удаленную
                     bool deleted = false, restored = false;
+                    int  step = g_selected_step;
+                    int8_t del_note = -1, res_note = -1;
+
                     pat_lock();
-                    if (g_selected_step < s_pattern.length) {
-                        int8_t *note = &s_pattern.notes[g_selected_step];
+                    if (step < s_pattern.length) {
+                        int8_t *note = &s_pattern.notes[step];
                         if (*note != -1) {
-                            backup_note = *note;
+                            s_deleted_note[step] = *note;
+                            del_note = *note;
                             *note = -1;
                             deleted = true;
-                        } else if (backup_note != -1) {
-                            *note = backup_note;
-                            backup_note = -1;
+                        } else if (s_deleted_note[step] != -1) {
+                            *note = s_deleted_note[step];
+                            res_note = *note;
+                            s_deleted_note[step] = -1;
                             restored = true;
                         }
                     }
                     pat_unlock();
-                    if (deleted)  ESP_LOGI(TAG, "ENC LONG: нота удалена");
-                    if (restored) ESP_LOGI(TAG, "ENC LONG: нота возвращена");
+
+                    if (deleted)       ESP_LOGI(TAG, "ENC LONG: шаг %d - удалена нота %d", step, del_note);
+                    else if (restored) ESP_LOGI(TAG, "ENC LONG: шаг %d - возвращена нота %d", step, res_note);
+                    else               ESP_LOGI(TAG, "ENC LONG: шаг %d - пусто, нечего восстанавливать", step);
                 } else {
                     g_is_playing = !g_is_playing;
                     ESP_LOGI(TAG, "ENC LONG PRESS");
@@ -302,8 +346,8 @@ void app_main(void) {
     encoder_init();
     buttons_init();
 
-    // Мьютекс защиты s_pattern между задачами input / midi / display
-    s_pat_mutex = xSemaphoreCreateMutex();
+    // Мьютекс создаем статически: буфер s_pat_mutex_buf лежит в .bss, heap не используется
+    s_pat_mutex = xSemaphoreCreateMutexStatic(&s_pat_mutex_buf);
     if (s_pat_mutex == NULL) ESP_LOGE(TAG, "Не удалось создать мьютекс паттерна!");
 
     gpio_config_t led_conf = {
@@ -317,7 +361,17 @@ void app_main(void) {
 
     regenerate_pattern();
 
-    xTaskCreate(midi_task, "midi_task", 4096, NULL, 10, NULL);
-    xTaskCreate(display_task, "display_task", 4096, NULL, 5, NULL);
-    xTaskCreate(input_task, "input_task", 4096, NULL, 8, NULL); 
+    // Задачи создаем статически (стеки и TCB выделены выше, heap не используется).
+    // Размер стека передаем в БАЙТАХ (sizeof массива), как и требует ESP-IDF.
+    s_midi_task = xTaskCreateStatic(midi_task, "midi_task", sizeof(s_midi_stack),
+                                    NULL, 10, s_midi_stack, &s_midi_tcb);
+    s_display_task = xTaskCreateStatic(display_task, "display_task", sizeof(s_display_stack),
+                                       NULL, 5, s_display_stack, &s_display_tcb);
+    s_input_task = xTaskCreateStatic(input_task, "input_task", sizeof(s_input_stack),
+                                     NULL, 8, s_input_stack, &s_input_tcb);
+
+    if (!s_midi_task || !s_display_task || !s_input_task) {
+        ESP_LOGE(TAG, "Не удалось создать задачи (static): midi=%p disp=%p input=%p",
+                 s_midi_task, s_display_task, s_input_task);
+    }
 }
