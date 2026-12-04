@@ -14,6 +14,9 @@
 
 #define LED_BPM_PIN 13
 
+// 1 = раз в 512 шагов печатать фактический интервал шага (диагностика тайминга)
+#define TIMING_LOG 1
+
 static const char *TAG = "MAIN";
 static pattern_t s_pattern;
 
@@ -86,6 +89,13 @@ void midi_task(void *pvParameters) {
     int8_t last_note = -1;
     TickType_t wake = xTaskGetTickCount();  // абсолютная точка расписания
     bool resync = true;                     // true = выровнять сетку от текущего момента
+    uint32_t step_rem = 0;                  // остаток дробной части длительности шага
+    uint32_t beat_step = 0;                 // сквозной счетчик шагов для сетки LED
+    uint8_t  last_bpm = 0;                  // для сброса остатка при смене BPM
+#if TIMING_LOG
+    uint32_t dbg_steps = 0;                 // счетчик шагов для замера интервала
+    TickType_t dbg_t0 = 0;                  // момент начала замера
+#endif
 
     while (1) {
         if (!g_is_playing) {
@@ -103,6 +113,12 @@ void midi_task(void *pvParameters) {
         if (resync) {
             wake = xTaskGetTickCount();
             resync = false;
+            step_rem = 0;
+            beat_step = 0;
+            last_bpm = 0;
+#if TIMING_LOG
+            dbg_steps = 0;
+#endif
         }
 
         for (uint8_t i = 0; i < MAX_PATTERN_STEPS; i++) {
@@ -119,12 +135,16 @@ void midi_task(void *pvParameters) {
 
             g_current_step = i;
 
-            // BPM пересчитываем на каждом шаге: изменение BPM в меню применяется сразу
+            // Точная длительность шага в тиках: 60*HZ/(bpm*4).
+            // Остаток от деления переносим на следующие шаги, иначе темп систематически
+            // уплывает: при 130 BPM 115 тиков вместо 115.38 давало ~200 мс за минуту.
             if (bpm < 30) bpm = 30;                 // защита от деления на 0
-            uint32_t step_ms = 60000u / (uint32_t)bpm / 4u;
-            if (step_ms < 21) step_ms = 21;
+            if (bpm != last_bpm) { last_bpm = bpm; step_rem = 0; }
 
-            TickType_t step_ticks = pdMS_TO_TICKS(step_ms);
+            uint32_t den = (uint32_t)bpm * 4u;
+            uint32_t num = 60u * (uint32_t)configTICK_RATE_HZ + step_rem;
+            TickType_t step_ticks = (TickType_t)(num / den);
+            step_rem = num % den;
             if (step_ticks < 2) step_ticks = 2;
 
             // Если отстали больше чем на 4 шага (задачу надолго заблокировали),
@@ -138,8 +158,8 @@ void midi_task(void *pvParameters) {
                 last_note = note;
             }
 
-            // --- СВЕТОДИОД: вспышка на 50% шага, строго по той же сетке ---
-            if (i % 4 == 0) {                        // сильная доля (0, 4, 8, 12...)
+            // --- СВЕТОДИОД: вспышка на 50% шага, сетка не зависит от длины паттерна ---
+            if ((beat_step % 4) == 0) {              // каждая 4-я шестнадцатая = доля
                 TickType_t on_ticks  = step_ticks / 2;        // половину шага LED горит
                 TickType_t off_ticks = step_ticks - on_ticks; // половину - погашен
 
@@ -151,6 +171,25 @@ void midi_task(void *pvParameters) {
                 // Обычный шаг, светодиод не трогаем
                 vTaskDelayUntil(&wake, step_ticks);
             }
+            beat_step++;                             // сквозной счетчик шагов
+
+#if TIMING_LOG
+            // Фактический интервал шага: 512 шагов ~ минута при 130 BPM.
+            // Цель = 60000000 / (bpm*4) мкс на шаг. Если факт совпадает - тайминг точный.
+            if (dbg_steps == 0) dbg_t0 = xTaskGetTickCount();
+            dbg_steps++;
+            if (dbg_steps >= 512) {
+                TickType_t dt = xTaskGetTickCount() - dbg_t0;
+                // dbg_t0 снят в конце 1-го шага, dt - в конце 512-го => интервалов 511
+                uint32_t us_per_step = (uint32_t)(((uint64_t)dt * 1000000ULL) /
+                                      ((uint64_t)configTICK_RATE_HZ * (dbg_steps - 1)));
+                uint32_t us_target = 60000000u / ((uint32_t)last_bpm * 4u);
+                ESP_LOGI(TAG, "TIMING: %u шагов за %u тиков -> %u мкс/шаг (цель %u), HZ=%d, bpm=%d",
+                         (unsigned)dbg_steps, (unsigned)dt, (unsigned)us_per_step,
+                         (unsigned)us_target, (int)configTICK_RATE_HZ, (int)last_bpm);
+                dbg_steps = 0;
+            }
+#endif
         }
     }
 }
@@ -369,7 +408,7 @@ void ui_task(void *pvParameters) {
             regenerate_pattern(); // перегенерация строго по настройкам из меню
             break;
 
-        case EV_BTN_MODE:   // физически это кнопка MENU (GPIO16)
+        case EV_BTN_MENU:   // кнопка MENU (GPIO16)
             g_menu_active = !g_menu_active;
             g_menu_edit = false;
             if (g_menu_active) g_edit_mode = false; // выходим из правки нот
@@ -414,7 +453,7 @@ void input_task(void *pvParameters) {
         // --- ФИЗИЧЕСКИЕ КНОПКИ -> события в очередь ---
         if (buttons_pressed(BTN_PLAY))     post_event(EV_BTN_PLAY, 0);
         if (buttons_pressed(BTN_GENERATE)) post_event(EV_BTN_GENERATE, 0);
-        if (buttons_pressed(BTN_MODE))     post_event(EV_BTN_MODE, 0);
+        if (buttons_pressed(BTN_MENU))     post_event(EV_BTN_MENU, 0);
 
         vTaskDelay(pdMS_TO_TICKS(10)); 
     }

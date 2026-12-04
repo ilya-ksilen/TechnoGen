@@ -13,11 +13,7 @@ typedef enum {
     EV_ENC_LONG,
     EV_BTN_PLAY,
     EV_BTN_GENERATE,
-    EV_BTN_MODE,
-    EV_BTN_GENRE,
-    EV_BTN_ROOT,
-    EV_BTN_SCALE,
-    EV_BTN_DELETE
+    EV_BTN_MENU
 } event_type_t;
 
 // Элемент очереди

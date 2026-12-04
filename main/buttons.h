@@ -4,13 +4,9 @@
 #include <stdbool.h>
 
 typedef enum {
-    BTN_PLAY = 0,
-    BTN_GENERATE,
-    BTN_MODE,
-    BTN_GENRE,
-    BTN_ROOT,
-    BTN_SCALE,
-    BTN_DELETE,
+    BTN_PLAY = 0,    // GPIO7
+    BTN_GENERATE,    // GPIO15
+    BTN_MENU,        // GPIO16
     BTN_COUNT
 } button_id_t;
 
