@@ -84,14 +84,25 @@ static void post_event(event_type_t type, int32_t value) {
 
 void midi_task(void *pvParameters) {
     int8_t last_note = -1;
+    TickType_t wake = xTaskGetTickCount();  // абсолютная точка расписания
+    bool resync = true;                     // true = выровнять сетку от текущего момента
 
     while (1) {
         if (!g_is_playing) {
             if (last_note != -1) { midi_send_note_off((uint8_t)last_note); last_note = -1; }
             g_current_step = -1;
             gpio_set_level(LED_BPM_PIN, 0); // Гасим светодиод на паузе
+            resync = true;                  // после паузы начинаем с чистого листа
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
+        }
+
+        // vTaskDelayUntil работает от АБСОЛЮТНОГО времени, поэтому на старте
+        // и после паузы выравниваем точку отсчета, иначе ядро попытается
+        // "догнать" расписание пачкой мгновенных шагов.
+        if (resync) {
+            wake = xTaskGetTickCount();
+            resync = false;
         }
 
         for (uint8_t i = 0; i < MAX_PATTERN_STEPS; i++) {
@@ -113,29 +124,32 @@ void midi_task(void *pvParameters) {
             uint32_t step_ms = 60000u / (uint32_t)bpm / 4u;
             if (step_ms < 21) step_ms = 21;
 
+            TickType_t step_ticks = pdMS_TO_TICKS(step_ms);
+            if (step_ticks < 2) step_ticks = 2;
+
+            // Если отстали больше чем на 4 шага (задачу надолго заблокировали),
+            // не "догоняем" пачкой нот - просто заново выравниваем расписание.
+            TickType_t now = xTaskGetTickCount();
+            if ((now - wake) > step_ticks * 4) wake = now;
+
             if (last_note != -1) midi_send_note_off((uint8_t)last_note);
             if (note != -1) {
                 midi_send_note_on((uint8_t)note, 100);
                 last_note = note;
             }
-            
-            // --- ЛОГИКА СВЕТОДИОДА: вспышка на 50% длительности шага ---
-            // Считаем в тиках: on + off = ровно длительность шага, поэтому деление
-            // на 2 не добавляет ошибку округления (иначе шаг "ускорялся" бы).
-            TickType_t step_ticks = pdMS_TO_TICKS(step_ms);
-            if (step_ticks < 2) step_ticks = 2;
 
+            // --- СВЕТОДИОД: вспышка на 50% шага, строго по той же сетке ---
             if (i % 4 == 0) {                        // сильная доля (0, 4, 8, 12...)
                 TickType_t on_ticks  = step_ticks / 2;        // половину шага LED горит
                 TickType_t off_ticks = step_ticks - on_ticks; // половину - погашен
 
                 gpio_set_level(LED_BPM_PIN, 1);
-                vTaskDelay(on_ticks);
+                vTaskDelayUntil(&wake, on_ticks);        // ждем до середины шага
                 gpio_set_level(LED_BPM_PIN, 0);
-                vTaskDelay(off_ticks);
+                vTaskDelayUntil(&wake, off_ticks);       // и до конца шага
             } else {
                 // Обычный шаг, светодиод не трогаем
-                vTaskDelay(step_ticks);
+                vTaskDelayUntil(&wake, step_ticks);
             }
         }
     }
