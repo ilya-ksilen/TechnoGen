@@ -2,12 +2,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "pattern_generator.h"
 #include "midi_out.h"
 #include "display.h"
 #include "encoder.h"
 #include "buttons.h"
+#include "app_events.h"
 #include "driver/gpio.h"
 
 #define LED_BPM_PIN 13
@@ -54,16 +56,31 @@ static inline void pat_unlock(void) { if (s_pat_mutex) xSemaphoreGive(s_pat_mute
 // ВАЖНО: ESP-IDF считает ulStackDepth В БАЙТАХ (проверено на железе: 1024 -> 1 KB -> overflow).
 #define TASK_STACK_BYTES 4096             // 4 KB на задачу - столько же, сколько было у xTaskCreate
 
-static StaticTask_t s_midi_tcb, s_display_tcb, s_input_tcb;
+static StaticTask_t s_midi_tcb, s_display_tcb, s_input_tcb, s_ui_tcb;
 static StackType_t  s_midi_stack[TASK_STACK_BYTES / sizeof(StackType_t)];    // 1024 слова = 4 KB
 static StackType_t  s_display_stack[TASK_STACK_BYTES / sizeof(StackType_t)];
 static StackType_t  s_input_stack[TASK_STACK_BYTES / sizeof(StackType_t)];
+static StackType_t  s_ui_stack[TASK_STACK_BYTES / sizeof(StackType_t)];
 
 static StaticSemaphore_t s_pat_mutex_buf;
 
 static TaskHandle_t s_midi_task = NULL;
 static TaskHandle_t s_display_task = NULL;
 static TaskHandle_t s_input_task = NULL;
+static TaskHandle_t s_ui_task = NULL;
+
+// --- Очередь событий ввода (input_task -> ui_task) ---
+#define EVT_QUEUE_LEN 16
+static StaticQueue_t s_evt_queue_buf;
+static uint8_t       s_evt_queue_storage[EVT_QUEUE_LEN * sizeof(app_event_t)];
+static QueueHandle_t s_evt_queue = NULL;
+
+// Положить событие в очередь, не блокируя опрос ввода
+static void post_event(event_type_t type, int32_t value) {
+    if (s_evt_queue == NULL) return;
+    app_event_t ev = { .type = type, .value = value };
+    xQueueSend(s_evt_queue, &ev, 0);   // при переполнении событие теряем, но опрос не тормозим
+}
 
 void midi_task(void *pvParameters) {
     int8_t last_note = -1;
@@ -233,6 +250,119 @@ void edit_note(int delta) {
     ESP_LOGI(TAG, "EDIT step=%d note=%d", g_selected_step, new_note);
 }
 
+/* ==================== ЛОГИКА UI (потребитель событий) ==================== */
+
+// Вращение энкодера: в меню листаем ячейки/меняем значения, иначе шаги или ноты
+static void ui_on_delta(int delta) {
+    if (g_menu_active) {
+        // В меню инвертируем направление, как и в остальных режимах
+        if (g_menu_edit) {
+            menu_change_value(-delta);   // меняем значение выбранного параметра
+        } else {
+            g_menu_sel = wrap_int(g_menu_sel - delta, 0, MENU_CELLS - 1); // листаем ячейки
+        }
+        return;
+    }
+
+    if (g_edit_mode) {
+        edit_note(-delta);               // правим ноту на лету, в том числе во время игры
+    } else {
+        g_selected_step -= delta;
+        if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
+        if (g_selected_step >= s_pattern.length) g_selected_step = 0;
+    }
+}
+
+// Короткий клик энкодером
+static void ui_on_click(void) {
+    if (g_menu_active) {
+        g_menu_edit = !g_menu_edit;      // вход/выход из редактирования параметра
+        ESP_LOGI(TAG, "MENU %s", g_menu_edit ? "EDIT" : "SELECT");
+    } else {
+        g_edit_mode = !g_edit_mode;      // вход/выход из правки нот, паттерн НЕ останавливаем
+        ESP_LOGI(TAG, "ENC CLICK (%s)", g_edit_mode ? "EDIT" : "NORMAL");
+    }
+}
+
+// Долгое нажатие энкодером
+static void ui_on_long_press(void) {
+    if (g_menu_active) return;           // в меню игнорируем
+
+    if (!g_edit_mode) {                  // вне EDIT - play/stop
+        g_is_playing = !g_is_playing;
+        ESP_LOGI(TAG, "ENC LONG PRESS (play=%d)", (int)g_is_playing);
+        return;
+    }
+
+    // В режиме EDIT: удалить ноту / вернуть удаленную
+    bool deleted = false, restored = false;
+    int  step = g_selected_step;
+    int8_t del_note = -1, res_note = -1;
+
+    pat_lock();
+    if (step < s_pattern.length) {
+        int8_t *note = &s_pattern.notes[step];
+        if (*note != -1) {
+            s_deleted_note[step] = *note;
+            del_note = *note;
+            *note = -1;
+            deleted = true;
+        } else if (s_deleted_note[step] != -1) {
+            *note = s_deleted_note[step];
+            res_note = *note;
+            s_deleted_note[step] = -1;
+            restored = true;
+        }
+    }
+    pat_unlock();
+
+    if (deleted)       ESP_LOGI(TAG, "ENC LONG: шаг %d - удалена нота %d", step, del_note);
+    else if (restored) ESP_LOGI(TAG, "ENC LONG: шаг %d - возвращена нота %d", step, res_note);
+    else               ESP_LOGI(TAG, "ENC LONG: шаг %d - пусто, нечего восстанавливать", step);
+}
+
+// Задача-потребитель: разбирает очередь событий и меняет состояние устройства
+void ui_task(void *pvParameters) {
+    app_event_t ev;
+    while (1) {
+        if (xQueueReceive(s_evt_queue, &ev, portMAX_DELAY) != pdTRUE) continue;
+
+        switch (ev.type) {
+        case EV_ENC_LEFT:
+        case EV_ENC_RIGHT: {
+            int delta = (ev.type == EV_ENC_RIGHT) ? (int)ev.value : -(int)ev.value;
+            if (delta != 0) ui_on_delta(delta);
+            break;
+        }
+        case EV_ENC_CLICK:  ui_on_click();      break;
+        case EV_ENC_LONG:   ui_on_long_press();  break;
+
+        case EV_BTN_PLAY:
+            ESP_LOGI(TAG, ">>> [GPIO 7] PLAY/STOP");
+            g_edit_mode = false;
+            g_is_playing = !g_is_playing;
+            break;
+
+        case EV_BTN_GENERATE:
+            ESP_LOGI(TAG, ">>> [GPIO 15] GENERATE");
+            regenerate_pattern(); // перегенерация строго по настройкам из меню
+            break;
+
+        case EV_BTN_MODE:   // физически это кнопка MENU (GPIO16)
+            g_menu_active = !g_menu_active;
+            g_menu_edit = false;
+            if (g_menu_active) g_edit_mode = false; // выходим из правки нот
+            ESP_LOGI(TAG, ">>> [GPIO 16] MENU %s", g_menu_active ? "ON" : "OFF");
+            break;
+
+        default:
+            break;
+        }
+    }
+}
+
+/* ==================== ВВОД (производитель событий) ==================== */
+
 void input_task(void *pvParameters) {
     TickType_t t_start = xTaskGetTickCount();
     bool stack_logged = false;
@@ -243,98 +373,27 @@ void input_task(void *pvParameters) {
 
         // Один раз через 3 секунды печатаем свободный стек всех задач
         if (!stack_logged && (xTaskGetTickCount() - t_start) > pdMS_TO_TICKS(3000)) {
-            ESP_LOGI(TAG, "Стек свободно (байт): midi=%u display=%u input=%u",
+            ESP_LOGI(TAG, "Стек свободно (байт): midi=%u display=%u ui=%u input=%u",
                      (unsigned)uxTaskGetStackHighWaterMark(s_midi_task),
                      (unsigned)uxTaskGetStackHighWaterMark(s_display_task),
+                     (unsigned)uxTaskGetStackHighWaterMark(s_ui_task),
                      (unsigned)uxTaskGetStackHighWaterMark(s_input_task));
             stack_logged = true;
         }
-        
-        // --- ЭНКОДЕР ---
+
+        // --- ЭНКОДЕР -> события в очередь ---
         btn_event_t ev = encoder_get_button_event();
+        if (ev == BTN_CLICK)           post_event(EV_ENC_CLICK, 0);
+        else if (ev == BTN_LONG_PRESS) post_event(EV_ENC_LONG, 0);
+
         int delta = encoder_get_delta();
+        if (delta > 0)      post_event(EV_ENC_RIGHT, delta);
+        else if (delta < 0) post_event(EV_ENC_LEFT, -delta);
 
-        if (g_menu_active) {
-            // ===== РЕЖИМ МЕНЮ =====
-            if (ev == BTN_CLICK) {
-                g_menu_edit = !g_menu_edit; // вход/выход из редактирования параметра
-                ESP_LOGI(TAG, "MENU %s", g_menu_edit ? "EDIT" : "SELECT");
-            }
-            if (delta != 0) {
-                // В меню инвертируем направление, как и в остальных режимах
-                if (g_menu_edit) {
-                    menu_change_value(-delta);   // меняем значение выбранного параметра
-                } else {
-                    // листаем ячейки меню
-                    g_menu_sel = wrap_int(g_menu_sel - delta, 0, MENU_CELLS - 1);
-                }
-            }
-        } else {
-            // ===== РЕЖИМ ИГРЫ / ПРАВКИ НОТ =====
-            if (ev == BTN_CLICK) {
-                // Вход/выход из правки нот. Паттерн НЕ останавливаем.
-                g_edit_mode = !g_edit_mode;
-                ESP_LOGI(TAG, "ENC CLICK (%s)", g_edit_mode ? "EDIT" : "NORMAL");
-            } else if (ev == BTN_LONG_PRESS) {
-                if (g_edit_mode) {
-                    // Долгое нажатие в Edit: удалить ноту / вернуть удаленную
-                    bool deleted = false, restored = false;
-                    int  step = g_selected_step;
-                    int8_t del_note = -1, res_note = -1;
-
-                    pat_lock();
-                    if (step < s_pattern.length) {
-                        int8_t *note = &s_pattern.notes[step];
-                        if (*note != -1) {
-                            s_deleted_note[step] = *note;
-                            del_note = *note;
-                            *note = -1;
-                            deleted = true;
-                        } else if (s_deleted_note[step] != -1) {
-                            *note = s_deleted_note[step];
-                            res_note = *note;
-                            s_deleted_note[step] = -1;
-                            restored = true;
-                        }
-                    }
-                    pat_unlock();
-
-                    if (deleted)       ESP_LOGI(TAG, "ENC LONG: шаг %d - удалена нота %d", step, del_note);
-                    else if (restored) ESP_LOGI(TAG, "ENC LONG: шаг %d - возвращена нота %d", step, res_note);
-                    else               ESP_LOGI(TAG, "ENC LONG: шаг %d - пусто, нечего восстанавливать", step);
-                } else {
-                    g_is_playing = !g_is_playing;
-                    ESP_LOGI(TAG, "ENC LONG PRESS");
-                }
-            }
-
-            if (delta != 0) {
-                if (g_edit_mode) {
-                    edit_note(-delta);   // правим ноту на лету, в том числе во время игры
-                } else {
-                    g_selected_step -= delta; 
-                    if (g_selected_step < 0) g_selected_step = s_pattern.length - 1;
-                    if (g_selected_step >= s_pattern.length) g_selected_step = 0;
-                }
-            }
-        }
-
-        // --- ФИЗИЧЕСКИЕ КНОПКИ ---
-        if (buttons_pressed(BTN_PLAY)) {
-            ESP_LOGI(TAG, ">>> [GPIO 7] PLAY/STOP");
-            g_edit_mode = false;
-            g_is_playing = !g_is_playing;
-        }
-        if (buttons_pressed(BTN_GENERATE)) {
-            ESP_LOGI(TAG, ">>> [GPIO 15] GENERATE");
-            regenerate_pattern(); // перегенерация строго по настройкам из меню
-        }
-        if (buttons_pressed(BTN_MODE)) {   // физически это кнопка MENU (GPIO16)
-            g_menu_active = !g_menu_active;
-            g_menu_edit = false;
-            if (g_menu_active) g_edit_mode = false; // выходим из правки нот
-            ESP_LOGI(TAG, ">>> [GPIO 16] MENU %s", g_menu_active ? "ON" : "OFF");
-        }
+        // --- ФИЗИЧЕСКИЕ КНОПКИ -> события в очередь ---
+        if (buttons_pressed(BTN_PLAY))     post_event(EV_BTN_PLAY, 0);
+        if (buttons_pressed(BTN_GENERATE)) post_event(EV_BTN_GENERATE, 0);
+        if (buttons_pressed(BTN_MODE))     post_event(EV_BTN_MODE, 0);
 
         vTaskDelay(pdMS_TO_TICKS(10)); 
     }
@@ -350,6 +409,11 @@ void app_main(void) {
     s_pat_mutex = xSemaphoreCreateMutexStatic(&s_pat_mutex_buf);
     if (s_pat_mutex == NULL) ESP_LOGE(TAG, "Не удалось создать мьютекс паттерна!");
 
+    // Очередь событий ввода создаем статически (storage и struct в .bss)
+    s_evt_queue = xQueueCreateStatic(EVT_QUEUE_LEN, sizeof(app_event_t),
+                                     s_evt_queue_storage, &s_evt_queue_buf);
+    if (s_evt_queue == NULL) ESP_LOGE(TAG, "Не удалось создать очередь событий!");
+
     gpio_config_t led_conf = {
         .pin_bit_mask = (1ULL << LED_BPM_PIN),
         .mode = GPIO_MODE_OUTPUT,
@@ -363,15 +427,18 @@ void app_main(void) {
 
     // Задачи создаем статически (стеки и TCB выделены выше, heap не используется).
     // Размер стека передаем в БАЙТАХ (sizeof массива), как и требует ESP-IDF.
+    // Приоритеты: плеер > UI > опрос ввода > дисплей.
     s_midi_task = xTaskCreateStatic(midi_task, "midi_task", sizeof(s_midi_stack),
                                     NULL, 10, s_midi_stack, &s_midi_tcb);
+    s_ui_task = xTaskCreateStatic(ui_task, "ui_task", sizeof(s_ui_stack),
+                                  NULL, 8, s_ui_stack, &s_ui_tcb);
+    s_input_task = xTaskCreateStatic(input_task, "input_task", sizeof(s_input_stack),
+                                     NULL, 6, s_input_stack, &s_input_tcb);
     s_display_task = xTaskCreateStatic(display_task, "display_task", sizeof(s_display_stack),
                                        NULL, 5, s_display_stack, &s_display_tcb);
-    s_input_task = xTaskCreateStatic(input_task, "input_task", sizeof(s_input_stack),
-                                     NULL, 8, s_input_stack, &s_input_tcb);
 
-    if (!s_midi_task || !s_display_task || !s_input_task) {
-        ESP_LOGE(TAG, "Не удалось создать задачи (static): midi=%p disp=%p input=%p",
-                 s_midi_task, s_display_task, s_input_task);
+    if (!s_midi_task || !s_ui_task || !s_input_task || !s_display_task) {
+        ESP_LOGE(TAG, "Не удалось создать задачи (static): midi=%p ui=%p input=%p disp=%p",
+                 s_midi_task, s_ui_task, s_input_task, s_display_task);
     }
 }
