@@ -119,16 +119,23 @@ void midi_task(void *pvParameters) {
                 last_note = note;
             }
             
-            // --- ЛОГИКА СВЕТОДИОДА ---
-            if (i % 4 == 0) { // Если это сильная доля (0, 4, 8, 12...)
-                gpio_set_level(LED_BPM_PIN, 1); // Включаем
-                vTaskDelay(pdMS_TO_TICKS(20));   // Ждем 20 мс (вспышка)
-                gpio_set_level(LED_BPM_PIN, 0); // Выключаем
-                // Ждем оставшееся время шага
-                vTaskDelay(pdMS_TO_TICKS(step_ms - 20)); 
+            // --- ЛОГИКА СВЕТОДИОДА: вспышка на 50% длительности шага ---
+            // Считаем в тиках: on + off = ровно длительность шага, поэтому деление
+            // на 2 не добавляет ошибку округления (иначе шаг "ускорялся" бы).
+            TickType_t step_ticks = pdMS_TO_TICKS(step_ms);
+            if (step_ticks < 2) step_ticks = 2;
+
+            if (i % 4 == 0) {                        // сильная доля (0, 4, 8, 12...)
+                TickType_t on_ticks  = step_ticks / 2;        // половину шага LED горит
+                TickType_t off_ticks = step_ticks - on_ticks; // половину - погашен
+
+                gpio_set_level(LED_BPM_PIN, 1);
+                vTaskDelay(on_ticks);
+                gpio_set_level(LED_BPM_PIN, 0);
+                vTaskDelay(off_ticks);
             } else {
                 // Обычный шаг, светодиод не трогаем
-                vTaskDelay(pdMS_TO_TICKS(step_ms));
+                vTaskDelay(step_ticks);
             }
         }
     }
